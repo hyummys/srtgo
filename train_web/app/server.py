@@ -1,0 +1,126 @@
+"""uvicorn app.server:make_app --factory 진입점
+
+구 web/backend/main.py의 앱 조립 로직(미들웨어, DI, startup/shutdown)을
+factory 패턴으로 재구성한 것. 로직은 그대로, 모듈 레벨 싱글턴만
+함수 스코프로 옮겨 make_app()을 여러 번 호출해도(e.g. 테스트) 서로
+독립적인 TaskManager/WSManager를 갖도록 했다.
+"""
+from __future__ import annotations
+
+import asyncio
+from contextlib import asynccontextmanager
+from pathlib import Path
+
+from fastapi import FastAPI, Request
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.staticfiles import StaticFiles
+from starlette.responses import JSONResponse
+
+from app import config, database
+from app.task_manager import TaskManager
+from app.ws_manager import WSManager
+from app.routers import auth, admin, settings, trains, reservations, macro, ws
+
+# Paths that skip JWT auth (legacy web/backend/main.py::_PUBLIC_PATHS)
+_PUBLIC_PATHS = {
+    "/docs", "/openapi.json", "/redoc",
+    "/api/health", "/api/user/register", "/api/user/login", "/api/trains/stations",
+}
+
+
+def make_app() -> FastAPI:
+    task_manager = TaskManager()
+    ws_manager = WSManager()
+    bot_task_holder: dict[str, asyncio.Task | None] = {"task": None}
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI):
+        await database.init_db()
+
+        # Start admin Telegram bot in background (no-op if not configured)
+        from app.telegram_bot import start_polling_bot
+        bot_task_holder["task"] = asyncio.create_task(start_polling_bot())
+
+        yield
+
+        bot_task = bot_task_holder["task"]
+        if bot_task and not bot_task.done():
+            bot_task.cancel()
+            try:
+                await bot_task
+            except asyncio.CancelledError:
+                pass
+
+        for task_info in task_manager.list_active():
+            task_manager.cancel_task(task_info["task_id"])
+
+    app = FastAPI(
+        title="train.james-seo.com",
+        docs_url=None,
+        redoc_url=None,
+        lifespan=lifespan,
+    )
+
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=config.CORS_ORIGINS,
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+
+    # JWT auth middleware (legacy: main.py::auth_middleware)
+    @app.middleware("http")
+    async def auth_middleware(request: Request, call_next):
+        if request.method == "OPTIONS":
+            return await call_next(request)
+        path = request.url.path
+        if path in _PUBLIC_PATHS or path.startswith("/ws/"):
+            return await call_next(request)
+
+        auth_header = request.headers.get("Authorization", "")
+        if not auth_header.startswith("Bearer "):
+            return JSONResponse(
+                status_code=401,
+                content={"detail": "Missing Authorization header", "code": "TOKEN_REQUIRED"},
+            )
+
+        from app.jwt_auth import decode_token
+        from jose import JWTError
+        token = auth_header[7:]
+        try:
+            decode_token(token)
+        except JWTError:
+            return JSONResponse(
+                status_code=401,
+                content={"detail": "Invalid or expired token", "code": "TOKEN_INVALID"},
+            )
+
+        return await call_next(request)
+
+    @app.get("/api/health")
+    async def health():
+        return {"status": "ok"}
+
+    # Wire shared TaskManager/WSManager into macro/ws routers (legacy: main.py init(tm, wm))
+    macro.init(task_manager, ws_manager)
+    ws.init(task_manager, ws_manager)
+
+    app.include_router(auth.router, prefix="/api")
+    app.include_router(admin.router, prefix="/api")
+    app.include_router(settings.router, prefix="/api")
+    app.include_router(trains.router, prefix="/api")
+    app.include_router(reservations.router, prefix="/api")
+    app.include_router(macro.router, prefix="/api")
+    app.include_router(ws.router)
+
+    # Static SPA mount LAST so it never shadows /api or /ws routes.
+    # train_web/static/ is empty until Task 7 (frontend build output) lands;
+    # StaticFiles(html=True) mounted on an empty dir would 404 every request
+    # anyway, so guard the mount on the dir actually having content to avoid
+    # any startup-time surprises and keep behavior obviously correct either way.
+    static_dir = Path(__file__).resolve().parent.parent / "static"
+    if static_dir.is_dir() and any(static_dir.iterdir()):
+        app.mount("/", StaticFiles(directory=str(static_dir), html=True), name="static")
+
+    return app
