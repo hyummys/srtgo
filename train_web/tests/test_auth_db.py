@@ -17,6 +17,9 @@ def clean_db():
     yield
 
 
+# NOTE: '첫 가입자 = admin' 규칙은 라우터(추후 태스크)에서 구현된다.
+# 아래 테스트는 database.create_user가 주어진 role/status를 그대로 저장하는지만 검증하며,
+# _register()가 라우터의 로직을 흉내낸다. 라우터 복원 시 실제 커버리지는 test_api.py가 담당.
 async def _register(username: str, password: str, nickname: str) -> dict:
     """Mimic the legacy auth router's registration flow: the first user
     becomes an approved admin, everyone after is a pending user. This
@@ -30,7 +33,7 @@ async def _register(username: str, password: str, nickname: str) -> dict:
     return {"id": user_id, "role": role, "status": status}
 
 
-def test_first_user_is_admin_approved():
+def test_create_user_stores_admin_role_and_approved_status():
     created = asyncio.run(_register("james", "pw1234", "제임스"))
     user = asyncio.run(database.get_user_by_username("james"))
     assert user["id"] == created["id"]
@@ -38,7 +41,7 @@ def test_first_user_is_admin_approved():
     assert user["status"] == "approved"
 
 
-def test_second_user_is_pending():
+def test_create_user_stores_pending_status():
     asyncio.run(_register("a", "x", "A"))
     asyncio.run(_register("b", "x", "B"))
     user = asyncio.run(database.get_user_by_username("b"))
@@ -50,7 +53,7 @@ def test_password_and_jwt_roundtrip():
     h = jwt_auth.hash_password("secret")
     assert jwt_auth.verify_password("secret", h)
     assert not jwt_auth.verify_password("wrong", h)
-    token = jwt_auth.create_access_token(42)
+    token = jwt_auth.create_access_token(42, "", "user")
     payload = jwt_auth.decode_token(token)
     assert int(payload["sub"]) == 42
 
