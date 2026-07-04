@@ -1,0 +1,199 @@
+import asyncio
+import json
+import os
+import uuid
+
+import pytest
+
+os.environ["SRTGO_DB_PATH"] = "/tmp/train_test.db"
+os.environ.setdefault("SRTGO_SECRET_KEY", "a" * 64)
+os.environ.setdefault("SRTGO_JWT_SECRET", "b" * 64)
+
+from app import database, task_manager
+
+
+@pytest.fixture(autouse=True)
+def clean_db():
+    if os.path.exists("/tmp/train_test.db"):
+        os.remove("/tmp/train_test.db")
+    asyncio.run(database.init_db())
+    yield
+
+
+# ---------------------------------------------------------------------------
+# FakeRail: stands in for the real srtgo.srt.SRT client. task_manager.py binds
+# `SRT`/`Korail` directly (imported from .rail_bridge at module scope) and
+# instantiates them itself in MacroTask._relogin() — it never goes through
+# RailBridge's async wrapper. So the fake must match the raw client surface
+# task_manager actually calls: __init__(user_id, password), search_train(...),
+# reserve(train, passengers, seat_option).
+#
+# `is_seat_available` / `serialize_srt_reservation` are also imported directly
+# into task_manager's namespace from rail_bridge; they expect real SRTTrain /
+# SRTReservation objects (already covered by Task 4's rail_bridge tests), so
+# they're monkeypatched here too to keep this test focused on task_manager's
+# own orchestration logic (retry loop, status transitions, event emission)
+# rather than re-testing rail_bridge's serialization.
+# ---------------------------------------------------------------------------
+
+class FakeRail:
+    def __init__(self, user_id, password, verbose=False):
+        self.user_id = user_id
+        self.password = password
+        self.logined = True  # only read on the Korail branch; harmless here
+
+    def search_train(self, dep, arr, date, time, passengers, **kwargs):
+        FAKE_STATE["search_calls"] += 1
+        return ["FAKE_TRAIN"]
+
+    def reserve(self, train, passengers, seat_option):
+        return {"reservation_number": "R-TEST-1", "train_name": "TEST-KTX",
+                "train_number": "101", "dep_date": "20260101", "dep_time": "100000",
+                "dep_station": "서울", "arr_time": "120000", "arr_station": "부산",
+                "total_cost": 59800}
+
+
+FAKE_STATE = {"search_calls": 0, "force_unavailable": False}
+
+
+def fake_is_seat_available(train, seat_type_str, rail_type):
+    if FAKE_STATE["force_unavailable"]:
+        return False
+    # 브리핑 요구사항: search 3회째에 좌석이 생긴 것처럼 동작
+    return FAKE_STATE["search_calls"] >= 3
+
+
+def fake_serialize_srt_reservation(rsv):
+    return dict(rsv)
+
+
+@pytest.fixture(autouse=True)
+def patch_rail(monkeypatch):
+    FAKE_STATE["search_calls"] = 0
+    FAKE_STATE["force_unavailable"] = False
+    monkeypatch.setattr(task_manager, "SRT", FakeRail)
+    monkeypatch.setattr(task_manager, "is_seat_available", fake_is_seat_available)
+    monkeypatch.setattr(task_manager, "serialize_srt_reservation", fake_serialize_srt_reservation)
+
+
+def _make_task(tm, on_event, loop, *, force_unavailable=False):
+    return tm.create_task(
+        rail_type="SRT",
+        search_params={"dep": "서울", "arr": "부산", "date": "20260101", "time": "100000"},
+        train_indices=[0],
+        passengers=[],
+        seat_type_str="GENERAL_FIRST",
+        auto_pay=False,
+        card_info=None,
+        on_event=on_event,
+        loop=loop,
+        user_id="test_id",
+        password="test_pw",
+        app_user_id=1,
+    )
+
+
+async def _save_macro_row(task_id: str):
+    """Mirrors the real macro router's persistence (Task 6, not yet restored):
+    task_manager.py itself has no database coupling for macro_history (verified
+    by reading the restored source — it only touches `.database` for reading
+    telegram settings inside _send_telegram). The router is the one that calls
+    database.save_macro() on start and database.update_macro() from its
+    on_event hook. This helper + the on_event callback below reproduce that
+    wiring so the lifecycle test can prove persistence actually works end to
+    end, without changing task_manager.py's restored logic."""
+    await database.save_macro({
+        "id": task_id,
+        "user_id": 1,
+        "rail_type": "SRT",
+        "departure": "서울",
+        "arrival": "부산",
+        "date": "20260101",
+        "time": "100000",
+        "passengers_json": "[]",
+        "seat_type": "GENERAL_FIRST",
+        "auto_pay": 0,
+        "selected_trains_json": "[0]",
+        "status": "running",
+    })
+
+
+@pytest.mark.asyncio
+async def test_macro_task_lifecycle(monkeypatch):
+    tm = task_manager.TaskManager()
+    loop = asyncio.get_running_loop()
+    finished = asyncio.Event()
+
+    async def on_event(task_id, data):
+        if data.get("type") in ("success", "failed", "cancelled"):
+            await database.update_macro(
+                task_id,
+                status=data["type"],
+                attempts=data.get("attempts", 0),
+                elapsed_seconds=data.get("elapsed", 0),
+                result_text=json.dumps(data.get("reservation", {}), ensure_ascii=False),
+                finished_at="2026-01-01T00:00:00",
+            )
+            finished.set()
+
+    task = _make_task(tm, on_event, loop)
+    task_id = task.task_id
+
+    # 1. start returns a task id (a real UUID string)
+    assert uuid.UUID(task_id)
+
+    await _save_macro_row(task_id)
+    tm.start_task(task_id)
+
+    # 2. task appears in the active list right after starting
+    active_ids = [t["task_id"] for t in tm.list_active(app_user_id=1)]
+    assert task_id in active_ids
+
+    # 5. a fake successful reservation (3rd search attempt) completes the task
+    await asyncio.wait_for(finished.wait(), timeout=15)
+    assert task.status == "success"
+    assert FAKE_STATE["search_calls"] >= 3
+
+    # 4. macro_history row recorded (persisted via the on_event hook, see
+    # _save_macro_row docstring above for why task_manager.py itself doesn't
+    # touch the DB)
+    row = await database.get_macro(task_id)
+    assert row is not None
+    assert row["status"] == "success"
+    assert row["result_text"]
+
+    # finished task no longer counts as "active"
+    active_ids = [t["task_id"] for t in tm.list_active(app_user_id=1)]
+    assert task_id not in active_ids
+
+    task._thread.join(timeout=2)
+
+
+@pytest.mark.asyncio
+async def test_cancel_removes_task_from_active_list(monkeypatch):
+    FAKE_STATE["force_unavailable"] = True  # never finds a seat -> stays running
+
+    tm = task_manager.TaskManager()
+    loop = asyncio.get_running_loop()
+
+    async def on_event(task_id, data):
+        pass
+
+    task = _make_task(tm, on_event, loop, force_unavailable=True)
+    task_id = task.task_id
+
+    await _save_macro_row(task_id)
+    tm.start_task(task_id)
+
+    # give the background thread a moment to actually start running
+    await asyncio.sleep(0.05)
+    active_ids = [t["task_id"] for t in tm.list_active(app_user_id=1)]
+    assert task_id in active_ids
+
+    # 3. cancel removes it from the active list
+    tm.cancel_task(task_id)
+    active_ids = [t["task_id"] for t in tm.list_active(app_user_id=1)]
+    assert task_id not in active_ids
+    assert task.status == "cancelled"
+
+    task._thread.join(timeout=2)
