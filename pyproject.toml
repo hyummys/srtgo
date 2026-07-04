@@ -28,6 +28,9 @@ dependencies = [
 dynamic = ["version"]
 [tool.setuptools_scm]
 
+[tool.setuptools]
+packages = ["srtgo"]
+
 [project.urls]
 Homepage = "https://github.com/lapis42/srtgo"
 
