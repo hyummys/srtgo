@@ -1,0 +1,14 @@
+[Unit]
+Description=SRT/KTX train reservation web (FastAPI, train.james-seo.com)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=james
+WorkingDirectory=/home/james/projects/srtgo/train_web
+ExecStart=/home/james/projects/srtgo/train_web/.venv/bin/uvicorn app.server:make_app --factory --host 127.0.0.1 --port 8773
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
