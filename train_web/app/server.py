@@ -75,7 +75,17 @@ def make_app() -> FastAPI:
         if request.method == "OPTIONS":
             return await call_next(request)
         path = request.url.path
-        if path in _PUBLIC_PATHS or path.startswith("/ws/"):
+        # Only /api/* routes carry JWT-protected data; everything else (the
+        # static SPA shell — index.html/app.js/style.css/manifest/sw.js/icons
+        # — and /ws/* (UUID-gated, see ws.py) must stay reachable without a
+        # token, since the browser has no token before the user logs in via
+        # the app itself. Task 7 (frontend) surfaced this: the static mount
+        # added in Task 6 was still being caught by this middleware because
+        # only a handful of /api/* paths were allow-listed. Per-route
+        # `Depends(get_current_user)` inside each /api/* router remains the
+        # actual enforcement layer (see task-6-report.md concern 5); this
+        # middleware is just the coarse gate in front of it.
+        if not path.startswith("/api/") or path in _PUBLIC_PATHS:
             return await call_next(request)
 
         auth_header = request.headers.get("Authorization", "")

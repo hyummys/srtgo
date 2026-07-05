@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>기차 예매 — james-seo</title>
+<link rel="manifest" href="/manifest.json">
+<link rel="stylesheet" href="/style.css">
+<link rel="icon" href="/icons/icon-192.png">
+<link rel="apple-touch-icon" href="/icons/icon-192.png">
+<meta name="theme-color" content="#1a1a2e">
+</head>
+<body>
+<header id="topbar">
+  <span class="brand">🚄 Train</span>
+  <span id="user-badge"></span>
+</header>
+<div id="toast" class="toast" hidden></div>
+<main id="view"></main>
+<nav id="bottom-nav" hidden>
+  <a href="#/search" data-route="#/search"><span class="icon">🔍</span>검색</a>
+  <a href="#/macro" data-route="#/macro"><span class="icon">⚙️</span>매크로</a>
+  <a href="#/reservations" data-route="#/reservations"><span class="icon">🎫</span>예약</a>
+  <a href="#/history" data-route="#/history"><span class="icon">🕓</span>이력</a>
+  <a href="#/settings" data-route="#/settings"><span class="icon">⚙</span>설정</a>
+  <a href="#/admin" data-route="#/admin" id="nav-admin" hidden><span class="icon">🛡</span>관리자</a>
+</nav>
+<script src="/app.js"></script>
+</body>
+</html>
