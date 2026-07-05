@@ -170,6 +170,68 @@ async def test_macro_task_lifecycle(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_macro_task_emits_failed_on_login_failure(monkeypatch):
+    """FakeRail whose constructor always raises -> _relogin() swallows the
+    exception internally (emits a non-terminal `error`) and leaves
+    self._client None, so _run()'s `if self._client is None` branch fires.
+    That must produce exactly one terminal `failed` event carrying
+    attempts/elapsed (see task_manager.py's _emit_failed), which is what
+    routers/macro.py's on_event needs to move the macro_history row out of
+    'running'. Task status must end up 'failed', not stuck."""
+
+    class AlwaysFailRail:
+        def __init__(self, user_id, password, verbose=False):
+            raise ConnectionError("simulated login failure")
+
+    monkeypatch.setattr(task_manager, "SRT", AlwaysFailRail)
+
+    tm = task_manager.TaskManager()
+    loop = asyncio.get_running_loop()
+    events = []
+    finished = asyncio.Event()
+
+    async def on_event(task_id, data):
+        events.append(data)
+        if data.get("type") in ("success", "failed", "cancelled"):
+            await database.update_macro(
+                task_id,
+                status=data["type"],
+                attempts=data.get("attempts", 0),
+                elapsed_seconds=data.get("elapsed", 0),
+                result_text=json.dumps(data.get("reservation", {}), ensure_ascii=False),
+                finished_at="2026-01-01T00:00:00",
+            )
+            finished.set()
+
+    task = _make_task(tm, on_event, loop)
+    task_id = task.task_id
+
+    await _save_macro_row(task_id)
+    tm.start_task(task_id)
+
+    await asyncio.wait_for(finished.wait(), timeout=10)
+    task._thread.join(timeout=2)
+
+    assert task.status == "failed"
+
+    failed_events = [e for e in events if e.get("type") == "failed"]
+    assert len(failed_events) == 1
+    assert failed_events[0]["attempts"] == 0
+    assert "elapsed" in failed_events[0]
+    assert "message" in failed_events[0]
+
+    # No non-terminal "error" event should have leaked through as the final
+    # word — the terminal "failed" event must be what on_event/DB saw last.
+    row = await database.get_macro(task_id)
+    assert row is not None
+    assert row["status"] == "failed"
+
+    # finished (failed) task no longer counts as "active"
+    active_ids = [t["task_id"] for t in tm.list_active(app_user_id=1)]
+    assert task_id not in active_ids
+
+
+@pytest.mark.asyncio
 async def test_cancel_removes_task_from_active_list(monkeypatch):
     FAKE_STATE["force_unavailable"] = True  # never finds a seat -> stays running
 

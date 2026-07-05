@@ -91,6 +91,21 @@ class MacroTask:
             self._on_event(self.task_id, data), self._loop
         )
 
+    def _emit_failed(self, message: str):
+        """Terminal failure: sets status and emits a `failed` event carrying
+        attempts/elapsed so routers/macro.py's on_event (which only persists
+        terminal state for types success/failed/cancelled) can update the
+        macro_history row instead of leaving it stuck at 'running'."""
+        self.status = "failed"
+        elapsed = (time.time() - self.start_time) if self.start_time else 0
+        self._emit({
+            "type": "failed",
+            "status": "failed",
+            "message": message,
+            "attempts": self.attempts,
+            "elapsed": round(elapsed, 1),
+        })
+
     def _sleep(self):
         interval = gammavariate(RESERVE_INTERVAL_SHAPE, RESERVE_INTERVAL_SCALE) + RESERVE_INTERVAL_MIN
         # Check cancel every 0.1s during sleep
@@ -118,12 +133,10 @@ class MacroTask:
         try:
             self._relogin()
             if self._client is None:
-                self.status = "failed"
-                self._emit({"type": "error", "message": "Login failed", "error_type": "login"})
+                self._emit_failed("Login failed")
                 return
         except Exception as e:
-            self.status = "failed"
-            self._emit({"type": "error", "message": f"Login failed: {e}", "error_type": "login"})
+            self._emit_failed(f"Login failed: {e}")
             return
 
         seat_option = get_seat_option(self.rail_type, self._seat_type_str)
@@ -284,7 +297,13 @@ class MacroTask:
 
         # Cancelled
         self.status = "cancelled"
-        self._emit({"type": "cancelled"})
+        elapsed = (time.time() - self.start_time) if self.start_time else 0
+        self._emit({
+            "type": "cancelled",
+            "status": "cancelled",
+            "attempts": self.attempts,
+            "elapsed": round(elapsed, 1),
+        })
 
     def _send_telegram(self, rsv_data: dict):
         try:

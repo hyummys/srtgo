@@ -1,5 +1,7 @@
-// Static-asset cache-first service worker.
-// /api/* and /ws/* are always network-only (live data, must never be served stale).
+// App-shell files use network-first (fresh code wins, cache is just the
+// offline fallback); icons/manifest use cache-first (rarely change, and a
+// stale icon is harmless). /api/* and /ws/* are always network-only (live
+// data, must never be served stale).
 const CACHE_NAME = "train-static-v1";
 const PRECACHE = [
   "/",
@@ -10,6 +12,9 @@ const PRECACHE = [
   "/icons/icon-192.png",
   "/icons/icon-512.png",
 ];
+// App shell: always try the network first so an installed PWA picks up new
+// app.js/style.css immediately; only fall back to the cache when offline.
+const APP_SHELL_PATHS = new Set(["/", "/index.html", "/app.js", "/style.css"]);
 
 self.addEventListener("install", (event) => {
   event.waitUntil(
@@ -42,6 +47,22 @@ self.addEventListener("fetch", (event) => {
     return;
   }
 
+  if (APP_SHELL_PATHS.has(url.pathname)) {
+    // Network-first: fetch fresh, update the cache, fall back to cache offline.
+    event.respondWith(
+      fetch(request).then((response) => {
+        if (response.ok) {
+          const copy = response.clone();
+          caches.open(CACHE_NAME).then((cache) => cache.put(request, copy));
+        }
+        return response;
+      }).catch(() => caches.match(request))
+    );
+    return;
+  }
+
+  // Cache-first for everything else (icons, manifest): rarely change, so
+  // serving stale is harmless and saves a network round-trip.
   event.respondWith(
     caches.match(request).then((cached) => {
       if (cached) return cached;

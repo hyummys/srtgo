@@ -95,7 +95,7 @@ class KorailBypass(Korail):
                 self.name = j["strCustNm"]
                 self.email = j.get("strEmailAdr", "")
                 self.phone_number = j.get("strCpNo", "")
-                print(f"로그인 성공: {self.name} (멤버십번호: {self.membership_number}, 전화번호: {self.phone_number})")
+                self._log(f"로그인 성공: {self.name} (멤버십번호: {self.membership_number}, 전화번호: {self.phone_number})")
                 self.logined = True
                 return True
 

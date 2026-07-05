@@ -21,16 +21,19 @@ const API = {
     } catch (e) {
       throw new Error("서버에 연결할 수 없습니다");
     }
-    if (r.status === 401) {
-      const wasLoggedIn = !!this.token;
-      this.logout();
-      throw new Error(wasLoggedIn ? "로그인이 필요합니다" : "인증 실패");
-    }
     let data = {};
     try {
       data = await r.json();
     } catch (e) {
       data = {};
+    }
+    // 401은 앱 JWT 문제(미들웨어가 body.code로 표시: TOKEN_REQUIRED/TOKEN_INVALID)일
+    // 때만 로그아웃한다. rail 계정 미설정/비번오류 등도 401을 반환하지만 그건
+    // code가 없으므로 아래 !r.ok 분기로 떨어져 인라인 에러로만 표시된다.
+    if (r.status === 401 && (data.code === "TOKEN_REQUIRED" || data.code === "TOKEN_INVALID")) {
+      const wasLoggedIn = !!this.token;
+      this.logout();
+      throw new Error(wasLoggedIn ? "로그인이 필요합니다" : "인증 실패");
     }
     if (!r.ok) {
       const detail = typeof data.detail === "string" ? data.detail : JSON.stringify(data.detail || data);
@@ -635,8 +638,18 @@ function connectMacroSocket(task) {
         if (cancelBtn) cancelBtn.disabled = true;
         break;
       }
+      case "failed": {
+        if (badge) { badge.textContent = "실패"; badge.className = "badge failed"; }
+        if (meta && data.attempts !== undefined) meta.textContent = `시도 ${data.attempts}회 · 경과 ${data.elapsed}초`;
+        macroLog(task.task_id, data.message || "매크로 실패", true);
+        const card = document.getElementById(`macro-card-${task.task_id}`);
+        const cancelBtn = card && card.querySelector(`[data-cancel="${task.task_id}"]`);
+        if (cancelBtn) cancelBtn.disabled = true;
+        break;
+      }
       case "cancelled":
         if (badge) { badge.textContent = "취소됨"; badge.className = "badge cancelled"; }
+        if (meta && data.attempts !== undefined) meta.textContent = `시도 ${data.attempts}회 · 경과 ${data.elapsed}초`;
         macroLog(task.task_id, "매크로가 취소되었습니다");
         break;
       default:
