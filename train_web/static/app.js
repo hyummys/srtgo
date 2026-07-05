@@ -1053,6 +1053,10 @@ async function renderSettingsDefaults() {
           <label>어린이<input type="number" name="child" min="0" max="9" value="${d.child}"></label>
           <label>경로<input type="number" name="senior" min="0" max="9" value="${d.senior}"></label>
         </div>
+        <div class="row">
+          <label>1~3급 장애인<input type="number" name="disability1to3" min="0" max="9" value="${d.disability1to3 ?? 0}"></label>
+          <label>4~6급 장애인<input type="number" name="disability4to6" min="0" max="9" value="${d.disability4to6 ?? 0}"></label>
+        </div>
         <div id="defaults-error" class="error-text"></div>
         <button type="submit">기본값 저장</button>
       </form>
@@ -1073,6 +1077,8 @@ async function renderSettingsDefaults() {
         adult: Number(fd.get("adult")) || 0,
         child: Number(fd.get("child")) || 0,
         senior: Number(fd.get("senior")) || 0,
+        disability1to3: Number(fd.get("disability1to3")) || 0,
+        disability4to6: Number(fd.get("disability4to6")) || 0,
       });
       toast("기본값이 저장되었습니다", true);
     } catch (err) {
