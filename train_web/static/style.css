@@ -247,6 +247,9 @@ a { color: var(--accent); }
 .badge.running { background: var(--accent); color: #fff; }
 .badge.cancelled, .badge.admin { background: var(--gray); color: #16162a; }
 
+.seat-ok { color: #22c55e; font-weight: 600; }
+.seat-no { color: #ef4444; font-weight: 600; }
+
 .train-item {
   display: flex;
   align-items: flex-start;

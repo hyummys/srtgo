@@ -25,6 +25,7 @@ from .rail_bridge import (
     SRTNetFunnelError,
     SRTLoginError,
     KorailError,
+    TrainType,
 )
 
 RESERVE_INTERVAL_SHAPE = 4
@@ -48,9 +49,11 @@ class MacroTask:
         user_id: str = "",
         password: str = "",
         app_user_id: int = 0,
+        ktx_only: bool = False,
     ):
         self.task_id = task_id
         self.rail_type = rail_type
+        self._ktx_only = ktx_only
         self.app_user_id = app_user_id  # Web app user ID for ownership
         self._client = None  # Created in _run() on the background thread
         self._search_params = search_params
@@ -172,6 +175,7 @@ class MacroTask:
                         passengers=self._passengers,
                         include_no_seats=True,
                         include_waiting_list=True,
+                        train_type=TrainType.KTX if self._ktx_only else TrainType.ALL,
                     )
 
                 # Check each selected train

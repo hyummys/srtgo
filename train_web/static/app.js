@@ -182,7 +182,33 @@ function updateChrome(path) {
 }
 
 window.addEventListener("hashchange", navigate);
-window.addEventListener("load", navigate);
+window.addEventListener("load", boot);
+
+/* 앱 부팅 시 토큰이 있으면 서버 기준 최신 사용자 정보(GET /api/user/me)로
+ * state.user + localStorage를 갱신한다. localStorage 캐시만 믿으면 강등된
+ * (admin -> user) 계정이 재승격 전 캐시로 관리자 탭을 계속 보게 되는 문제가
+ * 있었음(요구사항 4). 401(TOKEN_REQUIRED/TOKEN_INVALID)은 API.req가 이미
+ * logout() 처리하므로 여기서는 그 외 오류만 무시하고 진행한다. */
+async function boot() {
+  if (API.token) {
+    try {
+      const me = await API.get("/api/user/me");
+      const freshUser = {
+        id: me.id,
+        username: me.username,
+        nickname: me.nickname,
+        role: me.role,
+      };
+      state.user = freshUser;
+      localStorage.setItem("user", JSON.stringify(freshUser));
+    } catch (e) {
+      // TOKEN_REQUIRED/TOKEN_INVALID already triggered logout() inside
+      // API.req(); other errors (network, 403 pending/rejected) just fall
+      // through and render with whatever cached state.user we have.
+    }
+  }
+  navigate();
+}
 
 /* ────────────────────────────────────────────────────────────
  * 로그인 / 가입   POST /api/user/login, /api/user/register
@@ -335,21 +361,21 @@ function drawSearchForm(defaults) {
         <h3>승객</h3>
         <div class="row">
           <label>성인
-            <input type="number" name="adult" min="0" max="9" value="${defaults.adult ?? 1}">
+            <input type="number" name="adult" min="0" max="9" inputmode="numeric" pattern="[0-9]*" value="${defaults.adult ?? 1}">
           </label>
           <label>어린이
-            <input type="number" name="child" min="0" max="9" value="${defaults.child ?? 0}">
+            <input type="number" name="child" min="0" max="9" inputmode="numeric" pattern="[0-9]*" value="${defaults.child ?? 0}">
           </label>
         </div>
         <div class="row">
           <label>경로우대
-            <input type="number" name="senior" min="0" max="9" value="${defaults.senior ?? 0}">
+            <input type="number" name="senior" min="0" max="9" inputmode="numeric" pattern="[0-9]*" value="${defaults.senior ?? 0}">
           </label>
           <label>중증장애인
-            <input type="number" name="disability1to3" min="0" max="9" value="${defaults.disability1to3 ?? 0}">
+            <input type="number" name="disability1to3" min="0" max="9" inputmode="numeric" pattern="[0-9]*" value="${defaults.disability1to3 ?? 0}">
           </label>
           <label>경증장애인
-            <input type="number" name="disability4to6" min="0" max="9" value="${defaults.disability4to6 ?? 0}">
+            <input type="number" name="disability4to6" min="0" max="9" inputmode="numeric" pattern="[0-9]*" value="${defaults.disability4to6 ?? 0}">
           </label>
         </div>
         <button type="submit">열차 검색</button>
@@ -418,8 +444,8 @@ function drawTrainResults() {
           <div class="info">
             <div class="display">${escapeHtml(t.dep_time ? fmtTime(t.dep_time) : "")} → ${escapeHtml(t.arr_time ? fmtTime(t.arr_time) : "")}  ${escapeHtml(t.train_name || "")} ${escapeHtml(t.train_number || "")}</div>
             <div class="seats">
-              일반석: ${escapeHtml(t.general_seat_state || "-")} · 특실: ${escapeHtml(t.special_seat_state || "-")}
-              ${t.standby_available ? " · <b>예약대기 가능</b>" : ""} · 소요 ${t.duration_minutes ?? "?"}분
+              일반석: <span class="${t.general_available ? "seat-ok" : "seat-no"}">${escapeHtml(t.general_seat_state || "-")}</span> · 특실: <span class="${t.special_available ? "seat-ok" : "seat-no"}">${escapeHtml(t.special_seat_state || "-")}</span>
+              ${t.standby_available ? ' · <b class="seat-ok">예약대기 가능</b>' : ""} · 소요 ${t.duration_minutes ?? "?"}분
             </div>
           </div>
         </label>
@@ -1062,13 +1088,13 @@ async function renderSettingsDefaults() {
           </label>
         </div>
         <div class="row">
-          <label>성인<input type="number" name="adult" min="0" max="9" value="${d.adult}"></label>
-          <label>어린이<input type="number" name="child" min="0" max="9" value="${d.child}"></label>
-          <label>경로<input type="number" name="senior" min="0" max="9" value="${d.senior}"></label>
+          <label>성인<input type="number" name="adult" min="0" max="9" inputmode="numeric" pattern="[0-9]*" value="${d.adult}"></label>
+          <label>어린이<input type="number" name="child" min="0" max="9" inputmode="numeric" pattern="[0-9]*" value="${d.child}"></label>
+          <label>경로<input type="number" name="senior" min="0" max="9" inputmode="numeric" pattern="[0-9]*" value="${d.senior}"></label>
         </div>
         <div class="row">
-          <label>1~3급 장애인<input type="number" name="disability1to3" min="0" max="9" value="${d.disability1to3 ?? 0}"></label>
-          <label>4~6급 장애인<input type="number" name="disability4to6" min="0" max="9" value="${d.disability4to6 ?? 0}"></label>
+          <label>1~3급 장애인<input type="number" name="disability1to3" min="0" max="9" inputmode="numeric" pattern="[0-9]*" value="${d.disability1to3 ?? 0}"></label>
+          <label>4~6급 장애인<input type="number" name="disability4to6" min="0" max="9" inputmode="numeric" pattern="[0-9]*" value="${d.disability4to6 ?? 0}"></label>
         </div>
         <div id="defaults-error" class="error-text"></div>
         <button type="submit">기본값 저장</button>

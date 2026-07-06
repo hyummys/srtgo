@@ -10,6 +10,7 @@ os.environ.setdefault("SRTGO_SECRET_KEY", "a" * 64)
 os.environ.setdefault("SRTGO_JWT_SECRET", "b" * 64)
 
 from app import database, task_manager
+from app.rail_bridge import TrainType
 
 
 @pytest.fixture(autouse=True)
@@ -53,7 +54,33 @@ class FakeRail:
                 "total_cost": 59800}
 
 
-FAKE_STATE = {"search_calls": 0, "force_unavailable": False}
+# ---------------------------------------------------------------------------
+# FakeKorail: stands in for task_manager.Korail (KTX branch of `_relogin`).
+# Used by the requirement-3 tests below to record which `train_type` kwarg
+# _run()'s KTX search_train() call actually receives, so we can assert the
+# ktx_only -> TrainType threading (task_manager.py) without touching the
+# real srtgo.ktx client.
+# ---------------------------------------------------------------------------
+
+class FakeKorail:
+    def __init__(self, user_id, password, verbose=False):
+        self.user_id = user_id
+        self.password = password
+        self.logined = True
+
+    def search_train(self, dep, arr, date, time, passengers, **kwargs):
+        FAKE_STATE["search_calls"] += 1
+        FAKE_STATE["last_train_type"] = kwargs.get("train_type")
+        return ["FAKE_TRAIN"]
+
+    def reserve(self, train, passengers, seat_option):
+        return {"reservation_number": "R-TEST-1", "train_name": "TEST-KTX",
+                "train_number": "101", "dep_date": "20260101", "dep_time": "100000",
+                "dep_station": "서울", "arr_time": "120000", "arr_station": "부산",
+                "total_cost": 59800}
+
+
+FAKE_STATE = {"search_calls": 0, "force_unavailable": False, "last_train_type": None}
 
 
 def fake_is_seat_available(train, seat_type_str, rail_type):
@@ -71,7 +98,9 @@ def fake_serialize_srt_reservation(rsv):
 def patch_rail(monkeypatch):
     FAKE_STATE["search_calls"] = 0
     FAKE_STATE["force_unavailable"] = False
+    FAKE_STATE["last_train_type"] = None
     monkeypatch.setattr(task_manager, "SRT", FakeRail)
+    monkeypatch.setattr(task_manager, "Korail", FakeKorail)
     monkeypatch.setattr(task_manager, "is_seat_available", fake_is_seat_available)
     monkeypatch.setattr(task_manager, "serialize_srt_reservation", fake_serialize_srt_reservation)
 
@@ -259,3 +288,81 @@ async def test_cancel_removes_task_from_active_list(monkeypatch):
     assert task.status == "cancelled"
 
     task._thread.join(timeout=2)
+
+
+# ---------------------------------------------------------------------------
+# Requirement 3: "KTX만" option threading.
+# MacroTask's KTX branch of `_run` must pass `train_type=TrainType.KTX` to
+# search_train() when ktx_only=True, and `train_type=TrainType.ALL` when
+# ktx_only=False, so the macro's re-search uses the exact same filter as the
+# initial /trains/search that produced the train_indices the user selected
+# (index consistency — see rail_bridge.py / routers/trains.py).
+# ---------------------------------------------------------------------------
+
+def _make_ktx_task(tm, on_event, loop, *, ktx_only):
+    return tm.create_task(
+        rail_type="KTX",
+        search_params={"dep": "서울", "arr": "부산", "date": "20260101", "time": "100000"},
+        train_indices=[0],
+        passengers=[],
+        seat_type_str="GENERAL_FIRST",
+        auto_pay=False,
+        card_info=None,
+        on_event=on_event,
+        loop=loop,
+        user_id="test_id",
+        password="test_pw",
+        app_user_id=1,
+        ktx_only=ktx_only,
+    )
+
+
+async def _wait_for_search_call(timeout=5.0):
+    waited = 0.0
+    step = 0.05
+    while FAKE_STATE["search_calls"] < 1 and waited < timeout:
+        await asyncio.sleep(step)
+        waited += step
+    assert FAKE_STATE["search_calls"] >= 1, "search_train was never called"
+
+
+@pytest.mark.asyncio
+async def test_ktx_only_true_passes_ktx_train_type():
+    FAKE_STATE["force_unavailable"] = True  # keep looping so we can inspect + cancel
+
+    tm = task_manager.TaskManager()
+    loop = asyncio.get_running_loop()
+
+    async def on_event(task_id, data):
+        pass
+
+    task = _make_ktx_task(tm, on_event, loop, ktx_only=True)
+    tm.start_task(task.task_id)
+
+    await _wait_for_search_call()
+    tm.cancel_task(task.task_id)
+    task._thread.join(timeout=2)
+
+    assert FAKE_STATE["last_train_type"] == TrainType.KTX
+    assert FAKE_STATE["last_train_type"] == "100"
+
+
+@pytest.mark.asyncio
+async def test_ktx_only_false_passes_all_train_type():
+    FAKE_STATE["force_unavailable"] = True
+
+    tm = task_manager.TaskManager()
+    loop = asyncio.get_running_loop()
+
+    async def on_event(task_id, data):
+        pass
+
+    task = _make_ktx_task(tm, on_event, loop, ktx_only=False)
+    tm.start_task(task.task_id)
+
+    await _wait_for_search_call()
+    tm.cancel_task(task.task_id)
+    task._thread.join(timeout=2)
+
+    assert FAKE_STATE["last_train_type"] == TrainType.ALL
+    assert FAKE_STATE["last_train_type"] == "109"

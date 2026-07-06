@@ -35,6 +35,11 @@ async def start_macro(body: MacroStartRequest, user: dict = Depends(get_current_
     # Build passengers
     passengers = build_passengers(body.rail_type, body.passengers)
 
+    # KTX-only filter (option saved under category "SRT", key "options")
+    options_raw = await get_setting("SRT", "options", user_id=uid)
+    option_list = options_raw.split(",") if options_raw else []
+    ktx_only = body.rail_type == "KTX" and "ktx" in option_list
+
     # Load card info if auto-pay
     card_info = None
     if body.auto_pay:
@@ -96,6 +101,7 @@ async def start_macro(body: MacroStartRequest, user: dict = Depends(get_current_
         user_id=rail_user_id,
         password=password,
         app_user_id=uid,
+        ktx_only=ktx_only,
     )
 
     # Save to DB

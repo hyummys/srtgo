@@ -313,7 +313,7 @@ class RailBridge:
         return self._client
 
     async def search(self, dep: str, arr: str, date: str, time: str,
-                     passengers: list) -> list[dict]:
+                     passengers: list, train_type=None) -> list[dict]:
         def _do():
             if self.rail_type == "SRT":
                 trains = self._client.search_train(
@@ -322,17 +322,21 @@ class RailBridge:
                 )
                 return [serialize_srt_train(t) for t in trains]
             else:
+                kwargs = {}
+                if train_type is not None:
+                    kwargs["train_type"] = train_type
                 trains = self._client.search_train(
                     dep=dep, arr=arr, date=date, time=time,
                     passengers=passengers,
                     include_no_seats=True,
                     include_waiting_list=True,
+                    **kwargs,
                 )
                 return [serialize_ktx_train(t) for t in trains]
         return await asyncio.to_thread(_do)
 
     async def search_raw(self, dep: str, arr: str, date: str, time: str,
-                         passengers: list):
+                         passengers: list, train_type=None):
         """Returns raw train objects (for macro use)."""
         def _do():
             if self.rail_type == "SRT":
@@ -341,11 +345,15 @@ class RailBridge:
                     passengers=passengers, available_only=False,
                 )
             else:
+                kwargs = {}
+                if train_type is not None:
+                    kwargs["train_type"] = train_type
                 return self._client.search_train(
                     dep=dep, arr=arr, date=date, time=time,
                     passengers=passengers,
                     include_no_seats=True,
                     include_waiting_list=True,
+                    **kwargs,
                 )
         return await asyncio.to_thread(_do)
 

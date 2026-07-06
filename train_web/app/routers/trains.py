@@ -3,7 +3,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from ..models import SearchRequest
 from ..database import get_setting, set_setting
 from ..jwt_auth import get_current_user
-from ..rail_bridge import RailBridge, STATIONS, build_passengers
+from ..rail_bridge import RailBridge, STATIONS, build_passengers, TrainType
 
 router = APIRouter(tags=["trains"])
 
@@ -36,6 +36,13 @@ async def search_trains(body: SearchRequest, user: dict = Depends(get_current_us
 
     passengers = build_passengers(body.rail_type, body.passengers)
 
+    train_type = None
+    if body.rail_type == "KTX":
+        options = await get_setting("SRT", "options", user_id=uid)
+        option_list = options.split(",") if options else []
+        if "ktx" in option_list:
+            train_type = TrainType.KTX
+
     try:
         bridge = RailBridge(body.rail_type, user_id, password)
         await bridge.login()
@@ -45,6 +52,7 @@ async def search_trains(body: SearchRequest, user: dict = Depends(get_current_us
             date=body.date,
             time=body.time,
             passengers=passengers,
+            train_type=train_type,
         )
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Search failed: {e}")
