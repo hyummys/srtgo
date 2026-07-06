@@ -108,6 +108,24 @@ def make_app() -> FastAPI:
 
         return await call_next(request)
 
+    # App-shell 정적 파일은 항상 재검증하게 만든다. StaticFiles 기본값은
+    # Cache-Control: max-age=14400(4시간)이라, 배포 후에도 브라우저/PWA가
+    # 최대 4시간 동안 옛 index.html/app.js/style.css를 캐시에서 서빙하고
+    # 서비스워커의 network-first조차 이 HTTP 캐시에서 옛 파일을 받아온다.
+    # no-cache로 바꾸면 매 요청 ETag 재검증(대개 304)만 하므로 배포가
+    # 즉시 반영되면서도 대역폭 낭비는 없다. 아이콘(.png)은 그대로 장기 캐시.
+    _SHELL_SUFFIXES = (".html", ".js", ".css", ".json", ".webmanifest")
+
+    @app.middleware("http")
+    async def shell_no_cache(request: Request, call_next):
+        response = await call_next(request)
+        path = request.url.path
+        if not path.startswith("/api/") and (
+            path == "/" or path.endswith(_SHELL_SUFFIXES)
+        ):
+            response.headers["Cache-Control"] = "no-cache"
+        return response
+
     @app.get("/api/health")
     async def health():
         return {"status": "ok"}

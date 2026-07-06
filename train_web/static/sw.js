@@ -2,7 +2,7 @@
 // offline fallback); icons/manifest use cache-first (rarely change, and a
 // stale icon is harmless). /api/* and /ws/* are always network-only (live
 // data, must never be served stale).
-const CACHE_NAME = "train-static-v1";
+const CACHE_NAME = "train-static-v2";
 const PRECACHE = [
   "/",
   "/index.html",
@@ -48,9 +48,11 @@ self.addEventListener("fetch", (event) => {
   }
 
   if (APP_SHELL_PATHS.has(url.pathname)) {
-    // Network-first: fetch fresh, update the cache, fall back to cache offline.
+    // Network-first, bypassing the browser HTTP cache ({cache:"reload"}) so a
+    // stale max-age response can never shadow a fresh deploy; fall back to the
+    // SW cache only when offline.
     event.respondWith(
-      fetch(request).then((response) => {
+      fetch(request, { cache: "reload" }).then((response) => {
         if (response.ok) {
           const copy = response.clone();
           caches.open(CACHE_NAME).then((cache) => cache.put(request, copy));
