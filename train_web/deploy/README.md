@@ -1,4 +1,4 @@
-# 배포: srtgo-train (systemd + cloudflared)
+# 배포: ktx-train (systemd + cloudflared)
 
 `train_web`는 `uvicorn app.server:make_app --factory --host 127.0.0.1 --port 8773`로 실행되는
 FastAPI 앱(API + PWA 정적 서빙)이다. 아래는 이 앱을 systemd 상주 서비스로 등록하고
@@ -8,7 +8,7 @@ FastAPI 앱(API + PWA 정적 서빙)이다. 아래는 이 앱을 systemd 상주 
 
 ## 사전 완료 사항 (Claude Code가 이미 수행함)
 
-- `train_web/deploy/srtgo-train.service` 유닛 파일 작성 (본 디렉터리)
+- `train_web/deploy/ktx-train.service` 유닛 파일 작성 (본 디렉터리)
 - `/home/james/.cloudflared/config.yml`에 `train.james-seo.com → http://127.0.0.1:8773`
   ingress 규칙 추가 (백업: `config.yml.bak-<timestamp>`), `cloudflared tunnel ingress validate` 통과
 - DNS 라우트 등록: `cloudflared tunnel route dns bomicheck train.james-seo.com` (CNAME 생성됨)
@@ -20,13 +20,13 @@ FastAPI 앱(API + PWA 정적 서빙)이다. 아래는 이 앱을 systemd 상주 
 
 ```bash
 # 1. systemd 유닛 파일을 시스템 경로로 복사
-sudo cp /home/james/projects/srtgo/train_web/deploy/srtgo-train.service /etc/systemd/system/
+sudo cp /home/james/projects/srtgo/train_web/deploy/ktx-train.service /etc/systemd/system/
 
 # 2. systemd에 새 유닛 인식시키기
 sudo systemctl daemon-reload
 
-# 3. srtgo-train 서비스 활성화 + 즉시 기동
-sudo systemctl enable --now srtgo-train
+# 3. ktx-train 서비스 활성화 + 즉시 기동
+sudo systemctl enable --now ktx-train
 
 # 4. cloudflared 재시작 (config.yml 변경사항 반영 — 재시작 전까지는 적용 안 됨)
 sudo systemctl restart cloudflared
@@ -36,7 +36,7 @@ sudo systemctl restart cloudflared
 
 ```bash
 # 서비스 상태 확인 — 둘 다 active 여야 함
-systemctl is-active srtgo-train cloudflared
+systemctl is-active ktx-train cloudflared
 
 # 헬스체크 — {"status":"ok"} 기대
 curl -s https://train.james-seo.com/api/health
@@ -50,9 +50,9 @@ curl -s -o /dev/null -w '%{http_code}\n' https://train.james-seo.com/
 
 ## 트러블슈팅
 
-- `systemctl status srtgo-train`으로 기동 실패 로그 확인. `WorkingDirectory`,
+- `systemctl status ktx-train`으로 기동 실패 로그 확인. `WorkingDirectory`,
   `.venv/bin/uvicorn` 경로, `train_web/.env`(SRTGO_SECRET_KEY 등) 존재 여부 점검.
-- `journalctl -u srtgo-train -f`로 실시간 로그 확인.
+- `journalctl -u ktx-train -f`로 실시간 로그 확인.
 - `cloudflared` 재시작 후에도 404가 뜨면 `cloudflared tunnel ingress validate --config
   /home/james/.cloudflared/config.yml` 이 아니라
   `cloudflared tunnel --config /home/james/.cloudflared/config.yml ingress validate`
@@ -77,5 +77,5 @@ PWA도 다음 접속 시(온라인 상태라면) 바로 새 버전을 받는다.
 
 ## 파일 목록
 
-- `srtgo-train.service` — systemd 유닛 정의 (User=james, Restart=always)
+- `ktx-train.service` — systemd 유닛 정의 (User=james, Restart=always)
 - 이 파일(`README.md`) — 배포 체크리스트
