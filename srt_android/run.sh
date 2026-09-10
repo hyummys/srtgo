@@ -2,13 +2,28 @@
 set -e
 
 # ============================================================
-# run.sh - 릴리즈 APK 빌드 & 디바이스 실행 스크립트
-# Android Studio의 Run 버튼과 동일한 동작
+# run.sh - APK 빌드 & 디바이스 실행 스크립트
+# Usage: ./run.sh [debug|release]   (기본값: debug)
 # ============================================================
 
+BUILD_TYPE="${1:-debug}"
+
+case "$BUILD_TYPE" in
+    debug)
+        GRADLE_TASK="assembleDebug"
+        APK_PATH="app/build/outputs/apk/debug/app-debug.apk"
+        ;;
+    release)
+        GRADLE_TASK="assembleRelease"
+        APK_PATH="app/build/outputs/apk/release/app-release.apk"
+        ;;
+    *)
+        echo "Usage: $0 [debug|release]" >&2
+        exit 1
+        ;;
+esac
+
 APP_ID="com.srtgo.app"
-APK_PATH="app/build/outputs/apk/release/app-release.apk"
-MAIN_ACTIVITY="${APP_ID}.MainActivity"
 
 # 색상 정의
 RED='\033[0;31m'
@@ -58,18 +73,18 @@ fi
 print_success "디바이스 준비 완료"
 
 # ----------------------------------------------------------
-# 2) 릴리즈 APK 빌드
+# 2) APK 빌드
 # ----------------------------------------------------------
-print_step "릴리즈 APK 빌드 중... (시간이 소요됩니다)"
+print_step "${BUILD_TYPE} APK 빌드 중... (시간이 소요됩니다)"
 
 BUILD_START=$(date +%s)
-./gradlew assembleRelease --quiet
+./gradlew "$GRADLE_TASK" --quiet
 BUILD_END=$(date +%s)
 BUILD_TIME=$((BUILD_END - BUILD_START))
 
 if [ ! -f "$APK_PATH" ]; then
     print_error "APK 파일을 찾을 수 없습니다: $APK_PATH"
-    echo "   빌드 로그를 확인해주세요: ./gradlew assembleRelease"
+    echo "   빌드 로그를 확인해주세요: ./gradlew $GRADLE_TASK"
     exit 1
 fi
 
@@ -82,7 +97,19 @@ print_success "빌드 완료 (${BUILD_TIME}초, ${APK_SIZE})"
 print_step "앱 설치 중..."
 
 # -r: 기존 앱 위에 덮어설치, -d: 다운그레이드 허용
-$ADB install -r -d "$APK_PATH"
+INSTALL_OUTPUT=$($ADB install -r -d "$APK_PATH" 2>&1) || INSTALL_FAILED=1
+
+if [ "${INSTALL_FAILED:-0}" = "1" ]; then
+    if echo "$INSTALL_OUTPUT" | grep -q "INSTALL_FAILED_UPDATE_INCOMPATIBLE"; then
+        print_warn "서명 불일치 감지 — 기존 앱을 제거하고 재설치합니다 (앱 데이터 삭제됨)"
+        $ADB uninstall "$APP_ID" >/dev/null
+        $ADB install -d "$APK_PATH"
+    else
+        echo "$INSTALL_OUTPUT"
+        print_error "앱 설치 실패"
+        exit 1
+    fi
+fi
 print_success "앱 설치 완료"
 
 # ----------------------------------------------------------
@@ -90,12 +117,10 @@ print_success "앱 설치 완료"
 # ----------------------------------------------------------
 print_step "앱 실행 중..."
 
-$ADB shell am start -n "${APP_ID}/${MAIN_ACTIVITY}" \
-    -a android.intent.action.MAIN \
-    -c android.intent.category.LAUNCHER
+$ADB shell monkey -p "$APP_ID" -c android.intent.category.LAUNCHER 1 >/dev/null
 
 print_success "앱이 실행되었습니다!"
 echo ""
 echo -e "${GREEN}═══════════════════════════════════════${NC}"
-echo -e "${GREEN}  빌드 & 실행 완료! (총 ${BUILD_TIME}초)${NC}"
+echo -e "${GREEN}  ${BUILD_TYPE} 빌드 & 실행 완료! (총 ${BUILD_TIME}초)${NC}"
 echo -e "${GREEN}═══════════════════════════════════════${NC}"
