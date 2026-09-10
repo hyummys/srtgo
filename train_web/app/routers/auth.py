@@ -14,6 +14,8 @@ from ..rail_bridge import RailBridge
 
 router = APIRouter(tags=["auth"])
 
+RAIL = "KTX"
+
 
 # ──────────────────────────────────────────────
 # User registration / login
@@ -91,21 +93,21 @@ async def get_me(user: dict = Depends(get_current_user)):
 
 
 # ──────────────────────────────────────────────
-# Rail login (SRT/KTX credential save) — per user
+# Rail login (코레일 계정 저장) — per user
 # ──────────────────────────────────────────────
 
 @router.post("/auth/login")
 async def rail_login(body: LoginRequest, user: dict = Depends(get_current_user)):
     try:
-        bridge = RailBridge(body.rail_type, body.id, body.password)
+        bridge = RailBridge(body.id, body.password)
         info = await bridge.login()
     except Exception as e:
         raise HTTPException(status_code=401, detail=f"Login failed: {e}")
 
     uid = user["id"]
-    await set_setting(body.rail_type, "id", body.id, user_id=uid)
-    await set_setting(body.rail_type, "pass", body.password, user_id=uid)
-    await set_setting(body.rail_type, "ok", "1", user_id=uid)
+    await set_setting(RAIL, "id", body.id, user_id=uid)
+    await set_setting(RAIL, "pass", body.password, user_id=uid)
+    await set_setting(RAIL, "ok", "1", user_id=uid)
 
     return {"status": "ok", "user": info}
 
@@ -113,15 +115,12 @@ async def rail_login(body: LoginRequest, user: dict = Depends(get_current_user))
 @router.get("/auth/status")
 async def auth_status(user: dict = Depends(get_current_user)):
     uid = user["id"]
-    result = {}
-    for rail_type in ("SRT", "KTX"):
-        ok = await get_setting(rail_type, "ok", user_id=uid)
-        rail_id = await get_setting(rail_type, "id", user_id=uid)
-        result[rail_type] = {
-            "logged_in": ok == "1" and rail_id is not None,
-            "id": rail_id,
-        }
-    return result
+    ok = await get_setting(RAIL, "ok", user_id=uid)
+    rail_id = await get_setting(RAIL, "id", user_id=uid)
+    return {
+        "logged_in": ok == "1" and rail_id is not None,
+        "id": rail_id,
+    }
 
 
 def _mask_id(user_id: str) -> str:

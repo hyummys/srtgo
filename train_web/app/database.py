@@ -8,7 +8,6 @@ from .crypto import encrypt, decrypt
 
 # Fields that must be encrypted at rest
 ENCRYPTED_FIELDS = {
-    ("SRT", "id"), ("SRT", "pass"),
     ("KTX", "id"), ("KTX", "pass"),
     ("card", "number"), ("card", "password"), ("card", "birthday"), ("card", "expire"),
     ("telegram", "token"),
@@ -109,7 +108,29 @@ async def init_db():
         elif "user_id" not in macro_columns:
             await db.execute("ALTER TABLE macro_history ADD COLUMN user_id INTEGER NOT NULL DEFAULT 0")
 
+        await _migrate_srt_to_ktx(db)
+
         await db.commit()
+
+
+async def _migrate_srt_to_ktx(db: aiosqlite.Connection):
+    """2026-09 고속철도 통합: SRT 레일 제거에 따른 settings 정리.
+
+    - ("SRT", "options")는 원래 KTX 전용 옵션("KTX만 검색")이 잘못된 카테고리에
+      저장돼 있던 것이라 ("KTX", "options")로 옮긴다. 이미 KTX 쪽에 값이 있으면
+      UPDATE OR IGNORE가 건너뛰고, 남은 SRT 행은 아래 DELETE가 지운다.
+    - 나머지 SRT 행(자격증명 id/pass/ok, 역 목록, 기본값)은 더 이상 읽는 코드가
+      없고 암호화된 SRT 계정정보를 남겨둘 이유도 없으므로 삭제한다.
+    """
+    cursor = await db.execute("SELECT COUNT(*) FROM settings WHERE category = 'SRT'")
+    row = await cursor.fetchone()
+    if not row or not row[0]:
+        return
+
+    await db.execute(
+        "UPDATE OR IGNORE settings SET category = 'KTX' WHERE category = 'SRT' AND key = 'options'"
+    )
+    await db.execute("DELETE FROM settings WHERE category = 'SRT'")
 
 
 # ──────────────────────────────────────────────

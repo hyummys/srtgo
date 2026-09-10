@@ -11,29 +11,25 @@ from ..database import get_setting, set_setting, get_all_settings, delete_settin
 from ..jwt_auth import get_current_user
 from ..rail_bridge import STATIONS, DEFAULT_STATIONS
 
+RAIL = "KTX"
+
 router = APIRouter(tags=["settings"])
 
 
 # --- Stations ---
 
-@router.get("/settings/stations/{rail_type}")
-async def get_stations(rail_type: str, user: dict = Depends(get_current_user)):
-    if rail_type not in ("SRT", "KTX"):
-        raise HTTPException(status_code=400, detail="Invalid rail_type")
-    uid = user["id"]
-    saved = await get_setting(rail_type, "station", user_id=uid)
-    selected = saved.split(",") if saved else DEFAULT_STATIONS.get(rail_type, [])
+@router.get("/settings/stations")
+async def get_stations(user: dict = Depends(get_current_user)):
+    saved = await get_setting(RAIL, "station", user_id=user["id"])
     return {
-        "available": STATIONS.get(rail_type, []),
-        "selected": selected,
+        "available": STATIONS,
+        "selected": saved.split(",") if saved else DEFAULT_STATIONS,
     }
 
 
-@router.put("/settings/stations/{rail_type}")
-async def save_stations(rail_type: str, body: StationSettingsRequest, user: dict = Depends(get_current_user)):
-    if rail_type not in ("SRT", "KTX"):
-        raise HTTPException(status_code=400, detail="Invalid rail_type")
-    await set_setting(rail_type, "station", ",".join(body.stations), user_id=user["id"])
+@router.put("/settings/stations")
+async def save_stations(body: StationSettingsRequest, user: dict = Depends(get_current_user)):
+    await set_setting(RAIL, "station", ",".join(body.stations), user_id=user["id"])
     return {"status": "ok"}
 
 
@@ -61,7 +57,7 @@ async def save_telegram(body: TelegramSettingsRequest, user: dict = Depends(get_
     try:
         import telegram
         bot = telegram.Bot(token=body.token)
-        await bot.send_message(chat_id=body.chat_id, text="SRTgo 웹 연결 테스트 성공!")
+        await bot.send_message(chat_id=body.chat_id, text="KTX 예매 웹 연결 테스트 성공!")
         await set_setting("telegram", "ok", "1", user_id=uid)
         return {"status": "ok", "message": "Telegram test message sent"}
     except Exception as e:
@@ -99,28 +95,24 @@ async def save_card(body: CardSettingsRequest, user: dict = Depends(get_current_
 
 @router.get("/settings/options")
 async def get_options(user: dict = Depends(get_current_user)):
-    saved = await get_setting("SRT", "options", user_id=user["id"])
+    saved = await get_setting(RAIL, "options", user_id=user["id"])
     options = saved.split(",") if saved else []
     return {"options": options}
 
 
 @router.put("/settings/options")
 async def save_options(body: OptionsSettingsRequest, user: dict = Depends(get_current_user)):
-    await set_setting("SRT", "options", ",".join(body.options), user_id=user["id"])
+    await set_setting(RAIL, "options", ",".join(body.options), user_id=user["id"])
     return {"status": "ok"}
 
 
 # --- Defaults ---
 
-@router.get("/settings/defaults/{rail_type}")
-async def get_defaults(rail_type: str, user: dict = Depends(get_current_user)):
-    if rail_type not in ("SRT", "KTX"):
-        raise HTTPException(status_code=400, detail="Invalid rail_type")
-    uid = user["id"]
-    settings = await get_all_settings(rail_type, user_id=uid)
-    is_srt = rail_type == "SRT"
+@router.get("/settings/defaults")
+async def get_defaults(user: dict = Depends(get_current_user)):
+    settings = await get_all_settings(RAIL, user_id=user["id"])
     return {
-        "departure": settings.get("departure", "수서" if is_srt else "서울"),
+        "departure": settings.get("departure", "서울"),
         "arrival": settings.get("arrival", "동대구"),
         "date": settings.get("date", ""),
         "time": settings.get("time", "120000"),
@@ -132,14 +124,11 @@ async def get_defaults(rail_type: str, user: dict = Depends(get_current_user)):
     }
 
 
-@router.put("/settings/defaults/{rail_type}")
-async def save_defaults(rail_type: str, body: DefaultsSettingsRequest, user: dict = Depends(get_current_user)):
-    if rail_type not in ("SRT", "KTX"):
-        raise HTTPException(status_code=400, detail="Invalid rail_type")
+@router.put("/settings/defaults")
+async def save_defaults(body: DefaultsSettingsRequest, user: dict = Depends(get_current_user)):
     uid = user["id"]
-    data = body.model_dump(exclude_none=True)
-    for key, value in data.items():
-        await set_setting(rail_type, key, str(value), user_id=uid)
+    for key, value in body.model_dump(exclude_none=True).items():
+        await set_setting(RAIL, key, str(value), user_id=uid)
     return {"status": "ok"}
 
 

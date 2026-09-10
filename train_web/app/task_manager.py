@@ -1,6 +1,6 @@
 """
 Background macro task lifecycle manager.
-Each macro runs in its own thread (SRT/Korail clients are synchronous).
+Each macro runs in its own thread (the Korail client is synchronous).
 """
 from __future__ import annotations
 
@@ -13,17 +13,11 @@ from random import gammavariate
 from datetime import datetime
 
 from .rail_bridge import (
-    RailBridge,
-    SRT,
     Korail,
     is_seat_available,
     get_seat_option,
-    build_passengers,
-    serialize_srt_reservation,
+    format_seats,
     serialize_ktx_reservation,
-    SRTError,
-    SRTNetFunnelError,
-    SRTLoginError,
     KorailError,
     TrainType,
 )
@@ -37,7 +31,6 @@ class MacroTask:
     def __init__(
         self,
         task_id: str,
-        rail_type: str,
         search_params: dict,
         train_indices: list[int],
         passengers: list,
@@ -50,10 +43,11 @@ class MacroTask:
         password: str = "",
         app_user_id: int = 0,
         ktx_only: bool = False,
+        allow_standby: bool = False,
     ):
         self.task_id = task_id
-        self.rail_type = rail_type
         self._ktx_only = ktx_only
+        self._allow_standby = allow_standby
         self.app_user_id = app_user_id  # Web app user ID for ownership
         self._client = None  # Created in _run() on the background thread
         self._search_params = search_params
@@ -120,16 +114,29 @@ class MacroTask:
 
     def _relogin(self):
         try:
-            if self.rail_type == "SRT":
-                self._client = SRT(self._user_id, self._password)
-            else:
-                client = Korail(self._user_id, self._password)
-                if not client.logined:
-                    raise KorailError("Re-login failed: credentials invalid")
-                self._client = client
+            client = Korail(self._user_id, self._password)
+            if not client.logined:
+                raise KorailError("Re-login failed: credentials invalid")
+            self._client = client
             self._emit({"type": "relogin", "message": "Re-login successful"})
         except Exception as e:
             self._emit({"type": "error", "message": f"Re-login failed: {e}", "error_type": "login"})
+
+    def _discard_standby(self, reservation):
+        """예약대기로 잡힌 예약을 되돌린다. 취소가 실패해도 매크로는 계속 돈다
+        (사용자에게 알리기만 하고, 예약 확인 화면에서 직접 지울 수 있다)."""
+        try:
+            self._client.cancel(reservation)
+            self._emit({
+                "type": "standby_discarded",
+                "message": "예약대기로 잡혀서 취소했습니다 — 실제 좌석을 계속 찾습니다",
+            })
+        except Exception as ex:
+            self._emit({
+                "type": "error",
+                "message": f"예약대기 자동 취소 실패 (예약 확인에서 직접 취소하세요): {ex}",
+                "error_type": "standby_cancel",
+            })
 
     def _run(self):
         # Login on this thread (same thread that will search/reserve)
@@ -142,7 +149,7 @@ class MacroTask:
             self._emit_failed(f"Login failed: {e}")
             return
 
-        seat_option = get_seat_option(self.rail_type, self._seat_type_str)
+        seat_option = get_seat_option(self._seat_type_str)
 
         while not self._cancel_event.is_set():
             self.attempts += 1
@@ -157,26 +164,16 @@ class MacroTask:
 
             try:
                 # Search trains
-                if self.rail_type == "SRT":
-                    trains = self._client.search_train(
-                        dep=self._search_params["dep"],
-                        arr=self._search_params["arr"],
-                        date=self._search_params["date"],
-                        time=self._search_params["time"],
-                        passengers=self._passengers,
-                        available_only=False,
-                    )
-                else:
-                    trains = self._client.search_train(
-                        dep=self._search_params["dep"],
-                        arr=self._search_params["arr"],
-                        date=self._search_params["date"],
-                        time=self._search_params["time"],
-                        passengers=self._passengers,
-                        include_no_seats=True,
-                        include_waiting_list=True,
-                        train_type=TrainType.KTX if self._ktx_only else TrainType.ALL,
-                    )
+                trains = self._client.search_train(
+                    dep=self._search_params["dep"],
+                    arr=self._search_params["arr"],
+                    date=self._search_params["date"],
+                    time=self._search_params["time"],
+                    passengers=self._passengers,
+                    include_no_seats=True,
+                    include_waiting_list=True,
+                    train_type=TrainType.KTX if self._ktx_only else TrainType.ALL,
+                )
 
                 # Check each selected train
                 for idx in self._train_indices:
@@ -184,11 +181,22 @@ class MacroTask:
                         break
                     if idx >= len(trains):
                         continue
-                    if is_seat_available(trains[idx], self._seat_type_str, self.rail_type):
+                    if is_seat_available(trains[idx], self._seat_type_str,
+                                         allow_standby=self._allow_standby):
                         # Reserve
                         reservation = self._client.reserve(
                             trains[idx], self._passengers, seat_option
                         )
+
+                        # Serialize result
+                        rsv_data = serialize_ktx_reservation(reservation)
+
+                        # Safety net: 좌석이 있다고 판단했는데도 예약대기가
+                        # 잡혔다면(검색~예매 사이에 매진) 결제 전에 취소하고
+                        # 계속 돈다.
+                        if not self._allow_standby and rsv_data.get("is_waiting"):
+                            self._discard_standby(reservation)
+                            continue
 
                         # Auto-pay if enabled
                         if self._auto_pay and self._card_info:
@@ -211,12 +219,6 @@ class MacroTask:
                                     "error_type": "payment",
                                 })
 
-                        # Serialize result
-                        if self.rail_type == "SRT":
-                            rsv_data = serialize_srt_reservation(reservation)
-                        else:
-                            rsv_data = serialize_ktx_reservation(reservation)
-
                         self.status = "success"
                         self.result_text = json.dumps(rsv_data, ensure_ascii=False)
                         elapsed = time.time() - self.start_time
@@ -233,39 +235,6 @@ class MacroTask:
                         return
 
                 # No seat available, sleep and retry
-                self._sleep()
-
-            except (SRTNetFunnelError,) as ex:
-                self._emit({
-                    "type": "error",
-                    "message": f"NetFunnel: {ex}",
-                    "error_type": "netfunnel",
-                })
-                if hasattr(self._client, 'clear'):
-                    self._client.clear()
-                self._sleep()
-
-            except (SRTLoginError,) as ex:
-                self._emit({
-                    "type": "error",
-                    "message": f"Login error: {ex}",
-                    "error_type": "login",
-                })
-                self._relogin()
-                self._sleep()
-
-            except SRTError as ex:
-                msg = str(ex)
-                if "로그인" in msg or "정상적인 경로" in msg:
-                    self._relogin()
-                elif "잔여석없음" in msg or "사용자가 많아" in msg or "마감" in msg:
-                    pass  # Expected, keep retrying
-                else:
-                    self._emit({
-                        "type": "error",
-                        "message": msg,
-                        "error_type": "srt",
-                    })
                 self._sleep()
 
             except KorailError as ex:
@@ -319,12 +288,14 @@ class MacroTask:
                 import telegram
                 bot = telegram.Bot(token=tg["token"])
                 msg = (
-                    f"SRTgo 예약 성공!\n"
+                    f"KTX 예약 성공!\n"
                     f"{rsv_data.get('train_name', '')} {rsv_data.get('train_number', '')}\n"
                     f"{rsv_data.get('dep_station', '')} -> {rsv_data.get('arr_station', '')}\n"
                     f"{rsv_data.get('dep_date', '')} {rsv_data.get('dep_time', '')}\n"
                     f"비용: {rsv_data.get('total_cost', '')}원"
                 )
+                if seats := format_seats(rsv_data.get("tickets")):
+                    msg += f"\n좌석: {seats}"
                 await bot.send_message(chat_id=tg["chat_id"], text=msg)
 
             asyncio.run_coroutine_threadsafe(_do(), self._loop)
@@ -360,7 +331,6 @@ class TaskManager:
         elapsed = (time.time() - task.start_time) if task.start_time else 0
         return {
             "task_id": task.task_id,
-            "rail_type": task.rail_type,
             "departure": task.departure,
             "arrival": task.arrival,
             "date": task.date,

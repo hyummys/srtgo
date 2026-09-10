@@ -5,13 +5,11 @@ from typing import Optional, Literal
 
 
 class LoginRequest(BaseModel):
-    rail_type: Literal["SRT", "KTX"]
     id: str = Field(min_length=1)
     password: str = Field(min_length=1)
 
 
 class SearchRequest(BaseModel):
-    rail_type: Literal["SRT", "KTX"]
     departure: str
     arrival: str
     date: str = Field(pattern=r"^\d{8}$")
@@ -20,7 +18,6 @@ class SearchRequest(BaseModel):
 
 
 class MacroStartRequest(BaseModel):
-    rail_type: Literal["SRT", "KTX"]
     departure: str
     arrival: str
     date: str = Field(pattern=r"^\d{8}$")
@@ -29,6 +26,8 @@ class MacroStartRequest(BaseModel):
     train_indices: list[int] = Field(min_length=1)
     seat_type: Literal["GENERAL_FIRST", "GENERAL_ONLY", "SPECIAL_FIRST", "SPECIAL_ONLY"] = "GENERAL_FIRST"
     auto_pay: bool = False
+    # 기본값 False: 실제 좌석이 있는 열차만 예매한다 (예약대기는 잡지 않음)
+    allow_standby: bool = False
 
 
 class StationSettingsRequest(BaseModel):

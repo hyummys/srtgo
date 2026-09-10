@@ -7,44 +7,43 @@ from ..rail_bridge import RailBridge, STATIONS, build_passengers, TrainType
 
 router = APIRouter(tags=["trains"])
 
+RAIL = "KTX"
+
 
 @router.get("/trains/stations")
 async def get_stations():
-    return STATIONS
+    return {"stations": STATIONS}
 
 
 @router.post("/trains/search")
 async def search_trains(body: SearchRequest, user: dict = Depends(get_current_user)):
     uid = user["id"]
-    user_id = await get_setting(body.rail_type, "id", user_id=uid)
-    password = await get_setting(body.rail_type, "pass", user_id=uid)
+    rail_id = await get_setting(RAIL, "id", user_id=uid)
+    password = await get_setting(RAIL, "pass", user_id=uid)
 
-    if not user_id or not password:
+    if not rail_id or not password:
         raise HTTPException(
             status_code=401,
-            detail=f"{body.rail_type} login required. Go to Settings to configure."
+            detail="코레일 로그인이 필요합니다. 설정에서 계정을 등록하세요.",
         )
 
     # Validate stations
-    available = STATIONS.get(body.rail_type, [])
-    if body.departure not in available:
+    if body.departure not in STATIONS:
         raise HTTPException(status_code=400, detail=f"Invalid departure station: {body.departure}")
-    if body.arrival not in available:
+    if body.arrival not in STATIONS:
         raise HTTPException(status_code=400, detail=f"Invalid arrival station: {body.arrival}")
     if body.departure == body.arrival:
         raise HTTPException(status_code=400, detail="Departure and arrival stations must differ")
 
-    passengers = build_passengers(body.rail_type, body.passengers)
+    passengers = build_passengers(body.passengers)
 
-    train_type = None
-    if body.rail_type == "KTX":
-        options = await get_setting("SRT", "options", user_id=uid)
-        option_list = options.split(",") if options else []
-        if "ktx" in option_list:
-            train_type = TrainType.KTX
+    # "KTX/KTX-산천만 검색" 옵션 — 무궁화/ITX 등 일반열차를 결과에서 뺀다
+    options = await get_setting(RAIL, "options", user_id=uid)
+    option_list = options.split(",") if options else []
+    train_type = TrainType.KTX if "ktx" in option_list else None
 
     try:
-        bridge = RailBridge(body.rail_type, user_id, password)
+        bridge = RailBridge(rail_id, password)
         await bridge.login()
         trains = await bridge.search(
             dep=body.departure,
@@ -58,9 +57,9 @@ async def search_trains(body: SearchRequest, user: dict = Depends(get_current_us
         raise HTTPException(status_code=500, detail=f"Search failed: {e}")
 
     # Save last search params as defaults
-    await set_setting(body.rail_type, "departure", body.departure, user_id=uid)
-    await set_setting(body.rail_type, "arrival", body.arrival, user_id=uid)
-    await set_setting(body.rail_type, "date", body.date, user_id=uid)
-    await set_setting(body.rail_type, "time", body.time, user_id=uid)
+    await set_setting(RAIL, "departure", body.departure, user_id=uid)
+    await set_setting(RAIL, "arrival", body.arrival, user_id=uid)
+    await set_setting(RAIL, "date", body.date, user_id=uid)
+    await set_setting(RAIL, "time", body.time, user_id=uid)
 
     return {"trains": trains}

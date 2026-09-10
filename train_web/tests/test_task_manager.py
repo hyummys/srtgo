@@ -22,51 +22,27 @@ def clean_db():
 
 
 # ---------------------------------------------------------------------------
-# FakeRail: stands in for the real srtgo.srt.SRT client. task_manager.py binds
-# `SRT`/`Korail` directly (imported from .rail_bridge at module scope) and
-# instantiates them itself in MacroTask._relogin() — it never goes through
+# FakeRail: stands in for the real Korail client. task_manager.py binds
+# `Korail` directly (imported from .rail_bridge at module scope) and
+# instantiates it itself in MacroTask._relogin() — it never goes through
 # RailBridge's async wrapper. So the fake must match the raw client surface
 # task_manager actually calls: __init__(user_id, password), search_train(...),
-# reserve(train, passengers, seat_option).
+# reserve(train, passengers, seat_option). It also records the `train_type`
+# kwarg so the ktx_only -> TrainType threading can be asserted below.
 #
-# `is_seat_available` / `serialize_srt_reservation` are also imported directly
-# into task_manager's namespace from rail_bridge; they expect real SRTTrain /
-# SRTReservation objects (already covered by Task 4's rail_bridge tests), so
-# they're monkeypatched here too to keep this test focused on task_manager's
-# own orchestration logic (retry loop, status transitions, event emission)
-# rather than re-testing rail_bridge's serialization.
+# `is_seat_available` / `serialize_ktx_reservation` are also imported directly
+# into task_manager's namespace from rail_bridge; they expect real KTXTrain /
+# Reservation objects (already covered by the rail_bridge tests), so they're
+# monkeypatched here too to keep this test focused on task_manager's own
+# orchestration logic (retry loop, status transitions, event emission) rather
+# than re-testing rail_bridge's serialization.
 # ---------------------------------------------------------------------------
 
 class FakeRail:
     def __init__(self, user_id, password, verbose=False):
         self.user_id = user_id
         self.password = password
-        self.logined = True  # only read on the Korail branch; harmless here
-
-    def search_train(self, dep, arr, date, time, passengers, **kwargs):
-        FAKE_STATE["search_calls"] += 1
-        return ["FAKE_TRAIN"]
-
-    def reserve(self, train, passengers, seat_option):
-        return {"reservation_number": "R-TEST-1", "train_name": "TEST-KTX",
-                "train_number": "101", "dep_date": "20260101", "dep_time": "100000",
-                "dep_station": "서울", "arr_time": "120000", "arr_station": "부산",
-                "total_cost": 59800}
-
-
-# ---------------------------------------------------------------------------
-# FakeKorail: stands in for task_manager.Korail (KTX branch of `_relogin`).
-# Used by the requirement-3 tests below to record which `train_type` kwarg
-# _run()'s KTX search_train() call actually receives, so we can assert the
-# ktx_only -> TrainType threading (task_manager.py) without touching the
-# real srtgo.ktx client.
-# ---------------------------------------------------------------------------
-
-class FakeKorail:
-    def __init__(self, user_id, password, verbose=False):
-        self.user_id = user_id
-        self.password = password
-        self.logined = True
+        self.logined = True  # read by _relogin()
 
     def search_train(self, dep, arr, date, time, passengers, **kwargs):
         FAKE_STATE["search_calls"] += 1
@@ -80,17 +56,19 @@ class FakeKorail:
                 "total_cost": 59800}
 
 
-FAKE_STATE = {"search_calls": 0, "force_unavailable": False, "last_train_type": None}
+FAKE_STATE = {"search_calls": 0, "force_unavailable": False, "last_train_type": None,
+              "last_allow_standby": None}
 
 
-def fake_is_seat_available(train, seat_type_str, rail_type):
+def fake_is_seat_available(train, seat_type_str, allow_standby=False):
+    FAKE_STATE["last_allow_standby"] = allow_standby
     if FAKE_STATE["force_unavailable"]:
         return False
     # 브리핑 요구사항: search 3회째에 좌석이 생긴 것처럼 동작
     return FAKE_STATE["search_calls"] >= 3
 
 
-def fake_serialize_srt_reservation(rsv):
+def fake_serialize_ktx_reservation(rsv):
     return dict(rsv)
 
 
@@ -99,15 +77,14 @@ def patch_rail(monkeypatch):
     FAKE_STATE["search_calls"] = 0
     FAKE_STATE["force_unavailable"] = False
     FAKE_STATE["last_train_type"] = None
-    monkeypatch.setattr(task_manager, "SRT", FakeRail)
-    monkeypatch.setattr(task_manager, "Korail", FakeKorail)
+    FAKE_STATE["last_allow_standby"] = None
+    monkeypatch.setattr(task_manager, "Korail", FakeRail)
     monkeypatch.setattr(task_manager, "is_seat_available", fake_is_seat_available)
-    monkeypatch.setattr(task_manager, "serialize_srt_reservation", fake_serialize_srt_reservation)
+    monkeypatch.setattr(task_manager, "serialize_ktx_reservation", fake_serialize_ktx_reservation)
 
 
-def _make_task(tm, on_event, loop, *, force_unavailable=False):
+def _make_task(tm, on_event, loop, *, force_unavailable=False, **extra):
     return tm.create_task(
-        rail_type="SRT",
         search_params={"dep": "서울", "arr": "부산", "date": "20260101", "time": "100000"},
         train_indices=[0],
         passengers=[],
@@ -119,6 +96,7 @@ def _make_task(tm, on_event, loop, *, force_unavailable=False):
         user_id="test_id",
         password="test_pw",
         app_user_id=1,
+        **extra,
     )
 
 
@@ -134,7 +112,7 @@ async def _save_macro_row(task_id: str):
     await database.save_macro({
         "id": task_id,
         "user_id": 1,
-        "rail_type": "SRT",
+        "rail_type": "KTX",
         "departure": "서울",
         "arrival": "부산",
         "date": "20260101",
@@ -212,7 +190,7 @@ async def test_macro_task_emits_failed_on_login_failure(monkeypatch):
         def __init__(self, user_id, password, verbose=False):
             raise ConnectionError("simulated login failure")
 
-    monkeypatch.setattr(task_manager, "SRT", AlwaysFailRail)
+    monkeypatch.setattr(task_manager, "Korail", AlwaysFailRail)
 
     tm = task_manager.TaskManager()
     loop = asyncio.get_running_loop()
@@ -292,16 +270,15 @@ async def test_cancel_removes_task_from_active_list(monkeypatch):
 
 # ---------------------------------------------------------------------------
 # Requirement 3: "KTX만" option threading.
-# MacroTask's KTX branch of `_run` must pass `train_type=TrainType.KTX` to
-# search_train() when ktx_only=True, and `train_type=TrainType.ALL` when
-# ktx_only=False, so the macro's re-search uses the exact same filter as the
-# initial /trains/search that produced the train_indices the user selected
-# (index consistency — see rail_bridge.py / routers/trains.py).
+# MacroTask._run must pass `train_type=TrainType.KTX` to search_train() when
+# ktx_only=True, and `train_type=TrainType.ALL` when ktx_only=False, so the
+# macro's re-search uses the exact same filter as the initial /trains/search
+# that produced the train_indices the user selected (index consistency —
+# see rail_bridge.py / routers/trains.py).
 # ---------------------------------------------------------------------------
 
 def _make_ktx_task(tm, on_event, loop, *, ktx_only):
     return tm.create_task(
-        rail_type="KTX",
         search_params={"dep": "서울", "arr": "부산", "date": "20260101", "time": "100000"},
         train_indices=[0],
         passengers=[],
@@ -366,3 +343,104 @@ async def test_ktx_only_false_passes_all_train_type():
 
     assert FAKE_STATE["last_train_type"] == TrainType.ALL
     assert FAKE_STATE["last_train_type"] == "109"
+
+
+# ---------------------------------------------------------------------------
+# 예약대기(standby) 차단.
+# MacroTask는 allow_standby 플래그를 is_seat_available()에 그대로 넘겨야 하고,
+# 기본값은 False여야 한다 — 좌석이 없는 열차에서 예약대기가 잡히는 것을 막는
+# 1차 방어선(rail_bridge.is_seat_available)이 이 플래그로 동작하기 때문이다.
+# ---------------------------------------------------------------------------
+
+async def _wait_for_availability_check(timeout=5.0):
+    waited = 0.0
+    while FAKE_STATE["last_allow_standby"] is None and waited < timeout:
+        await asyncio.sleep(0.05)
+        waited += 0.05
+    assert FAKE_STATE["last_allow_standby"] is not None, "is_seat_available was never called"
+
+
+@pytest.mark.parametrize("allow_standby", [None, False, True])
+@pytest.mark.asyncio
+async def test_allow_standby_is_threaded_to_seat_check(allow_standby):
+    FAKE_STATE["force_unavailable"] = True  # 계속 돌게 두고 플래그만 관찰
+
+    tm = task_manager.TaskManager()
+    loop = asyncio.get_running_loop()
+
+    async def on_event(task_id, data):
+        pass
+
+    extra = {} if allow_standby is None else {"allow_standby": allow_standby}
+    task = _make_task(tm, on_event, loop, **extra)
+    tm.start_task(task.task_id)
+
+    await _wait_for_availability_check()
+    tm.cancel_task(task.task_id)
+    task._thread.join(timeout=2)
+
+    # 인자를 생략하면 False가 기본값이어야 한다.
+    assert FAKE_STATE["last_allow_standby"] is bool(allow_standby)
+
+
+class StandbyRail(FakeRail):
+    """예매 결과가 항상 예약대기로 돌아오는 클라이언트 (검색~예매 사이 매진)."""
+
+    cancelled = []
+
+    def reserve(self, train, passengers, seat_option):
+        return {"reservation_number": "R-STANDBY", "is_waiting": True}
+
+    def cancel(self, reservation):
+        StandbyRail.cancelled.append(reservation)
+        return True
+
+
+@pytest.mark.asyncio
+async def test_standby_reservation_is_cancelled_and_macro_keeps_running(monkeypatch):
+    """allow_standby=False면 예약대기로 잡힌 예약은 결제 전에 취소되고 매크로는
+    계속 돌아야 한다 — success로 끝나면 안 된다."""
+    StandbyRail.cancelled = []
+    monkeypatch.setattr(task_manager, "Korail", StandbyRail)
+
+    tm = task_manager.TaskManager()
+    loop = asyncio.get_running_loop()
+    discarded = asyncio.Event()
+
+    async def on_event(task_id, data):
+        if data.get("type") == "standby_discarded":
+            discarded.set()
+
+    task = _make_task(tm, on_event, loop)
+    tm.start_task(task.task_id)
+
+    await asyncio.wait_for(discarded.wait(), timeout=15)
+    assert StandbyRail.cancelled, "standby reservation was not cancelled"
+    assert task.status == "running", "standby must not count as success"
+
+    tm.cancel_task(task.task_id)
+    task._thread.join(timeout=2)
+
+
+@pytest.mark.asyncio
+async def test_standby_reservation_is_kept_when_allowed(monkeypatch):
+    """allow_standby=True면 예약대기 결과도 그대로 success로 확정되어야 한다."""
+    StandbyRail.cancelled = []
+    monkeypatch.setattr(task_manager, "Korail", StandbyRail)
+
+    tm = task_manager.TaskManager()
+    loop = asyncio.get_running_loop()
+    finished = asyncio.Event()
+
+    async def on_event(task_id, data):
+        if data.get("type") == "success":
+            finished.set()
+
+    task = _make_task(tm, on_event, loop, allow_standby=True)
+    tm.start_task(task.task_id)
+
+    await asyncio.wait_for(finished.wait(), timeout=15)
+    task._thread.join(timeout=2)
+
+    assert task.status == "success"
+    assert not StandbyRail.cancelled

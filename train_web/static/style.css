@@ -262,6 +262,18 @@ a { color: var(--accent); }
 .train-item .display { font-weight: 600; }
 .train-item .seats { font-size: 0.82rem; color: var(--text-dim); margin-top: 4px; }
 
+.conn-state { margin-left: 8px; font-size: 0.78rem; }
+.conn-state.live { color: var(--green); }
+.conn-state.connecting { color: var(--text-dim); }
+.conn-state.retrying { color: var(--orange); }
+
+.seat-info {
+  margin-top: 4px;
+  font-size: 0.85rem;
+  font-weight: 600;
+  color: var(--accent);
+}
+
 .log-box {
   background: var(--bg);
   border: 1px solid var(--border);

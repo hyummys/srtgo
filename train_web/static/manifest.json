@@ -1,7 +1,7 @@
 {
   "name": "Train 예매",
   "short_name": "Train",
-  "description": "SRT/KTX 열차 예매 자동화 매크로 웹앱",
+  "description": "KTX 열차 예매 자동화 매크로 웹앱",
   "start_url": "/",
   "scope": "/",
   "display": "standalone",

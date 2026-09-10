@@ -10,6 +10,8 @@ from ..database import get_setting, get_all_settings, save_macro, update_macro
 from ..jwt_auth import get_current_user
 from ..rail_bridge import RailBridge, build_passengers
 
+RAIL = "KTX"
+
 router = APIRouter(tags=["macro"])
 
 # These will be set by main.py
@@ -26,19 +28,19 @@ def init(tm, wm):
 @router.post("/macro/start")
 async def start_macro(body: MacroStartRequest, user: dict = Depends(get_current_user)):
     uid = user["id"]
-    rail_user_id = await get_setting(body.rail_type, "id", user_id=uid)
-    password = await get_setting(body.rail_type, "pass", user_id=uid)
+    rail_user_id = await get_setting(RAIL, "id", user_id=uid)
+    password = await get_setting(RAIL, "pass", user_id=uid)
 
     if not rail_user_id or not password:
-        raise HTTPException(status_code=401, detail=f"{body.rail_type} login required")
+        raise HTTPException(status_code=401, detail="코레일 로그인이 필요합니다")
 
     # Build passengers
-    passengers = build_passengers(body.rail_type, body.passengers)
+    passengers = build_passengers(body.passengers)
 
-    # KTX-only filter (option saved under category "SRT", key "options")
-    options_raw = await get_setting("SRT", "options", user_id=uid)
+    # "KTX/KTX-산천만 검색" 옵션 — 무궁화/ITX 등 일반열차를 후보에서 뺀다
+    options_raw = await get_setting(RAIL, "options", user_id=uid)
     option_list = options_raw.split(",") if options_raw else []
-    ktx_only = body.rail_type == "KTX" and "ktx" in option_list
+    ktx_only = "ktx" in option_list
 
     # Load card info if auto-pay
     card_info = None
@@ -50,7 +52,7 @@ async def start_macro(body: MacroStartRequest, user: dict = Depends(get_current_
 
     # Verify credentials work before starting macro
     try:
-        bridge = RailBridge(body.rail_type, rail_user_id, password)
+        bridge = RailBridge(rail_user_id, password)
         await bridge.login()
         await bridge.search(
             dep=body.departure,
@@ -89,7 +91,6 @@ async def start_macro(body: MacroStartRequest, user: dict = Depends(get_current_
     }
 
     task = task_manager.create_task(
-        rail_type=body.rail_type,
         search_params=search_params,
         train_indices=body.train_indices,
         passengers=passengers,
@@ -102,13 +103,14 @@ async def start_macro(body: MacroStartRequest, user: dict = Depends(get_current_
         password=password,
         app_user_id=uid,
         ktx_only=ktx_only,
+        allow_standby=body.allow_standby,
     )
 
     # Save to DB
     await save_macro({
         "id": task.task_id,
         "user_id": uid,
-        "rail_type": body.rail_type,
+        "rail_type": RAIL,
         "departure": body.departure,
         "arrival": body.arrival,
         "date": body.date,

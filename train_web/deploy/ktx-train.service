@@ -1,5 +1,5 @@
 [Unit]
-Description=SRT/KTX train reservation web (FastAPI, train.james-seo.com)
+Description=KTX train reservation web (FastAPI, train.james-seo.com)
 After=network-online.target
 Wants=network-online.target
 

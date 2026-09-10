@@ -64,7 +64,7 @@ const API = {
 
 const state = {
   user: JSON.parse(localStorage.getItem("user") || "null"),
-  stationsCache: null, // {SRT:[...], KTX:[...]}
+  stationsCache: null, // 코레일 역 이름 배열
 };
 
 /* ── 공통 유틸 ── */
@@ -95,6 +95,13 @@ function fmtTime(hhmmss) {
 function fmtDate(yyyymmdd) {
   if (!yyyymmdd || yyyymmdd.length < 8) return yyyymmdd || "";
   return `${yyyymmdd.slice(0, 4)}-${yyyymmdd.slice(4, 6)}-${yyyymmdd.slice(6, 8)}`;
+}
+/** 예약 좌석 목록 -> "3호차 5A, 3호차 5B". 예약대기 좌석은 제외한다. */
+function formatSeats(tickets) {
+  return (tickets || [])
+    .filter((t) => !t.is_waiting && t.car && t.seat)
+    .map((t) => `${t.car}호차 ${t.seat}`)
+    .join(", ");
 }
 function toDateInputValue(yyyymmdd) {
   if (!yyyymmdd || yyyymmdd.length < 8) return "";
@@ -302,12 +309,11 @@ routes["#/register"] = function renderRegister() {
 
 /* ────────────────────────────────────────────────────────────
  * 검색 #/search
- * GET /api/trains/stations, GET /api/settings/defaults/{rail_type}
+ * GET /api/trains/stations, GET /api/settings/defaults
  * POST /api/trains/search, POST /api/macro/start
  * ──────────────────────────────────────────────────────────── */
 
 const searchState = {
-  railType: "SRT",
   trains: [],
   selected: new Set(),
 };
@@ -316,9 +322,9 @@ routes["#/search"] = async function renderSearch() {
   h(`<div class="empty-state">불러오는 중...</div>`);
   try {
     if (!state.stationsCache) {
-      state.stationsCache = await API.get("/api/trains/stations");
+      state.stationsCache = (await API.get("/api/trains/stations")).stations || [];
     }
-    const defaults = await API.get(`/api/settings/defaults/${searchState.railType}`);
+    const defaults = await API.get("/api/settings/defaults");
     drawSearchForm(defaults);
   } catch (err) {
     h(`<div class="card"><p class="error-text">${escapeHtml(err.message)}</p></div>`);
@@ -326,17 +332,13 @@ routes["#/search"] = async function renderSearch() {
 };
 
 function drawSearchForm(defaults) {
-  const stations = state.stationsCache[searchState.railType] || [];
+  const stations = state.stationsCache || [];
   const dateVal = defaults.date ? toDateInputValue(defaults.date) : toDateInputValue(todayYYYYMMDD());
   const timeVal = toTimeInputValue(defaults.time);
 
   h(`
     <h2>열차 검색</h2>
     <div class="card">
-      <div class="radio-row">
-        <label class="radio-row"><input type="radio" name="rail" value="SRT" ${searchState.railType === "SRT" ? "checked" : ""}> SRT</label>
-        <label class="radio-row"><input type="radio" name="rail" value="KTX" ${searchState.railType === "KTX" ? "checked" : ""}> KTX</label>
-      </div>
       <form id="search-form">
         <div class="row">
           <label>출발역
@@ -385,15 +387,6 @@ function drawSearchForm(defaults) {
     <div id="train-results"></div>
   `);
 
-  view.querySelectorAll('input[name="rail"]').forEach((r) => {
-    r.addEventListener("change", async (e) => {
-      searchState.railType = e.target.value;
-      searchState.trains = [];
-      searchState.selected.clear();
-      routes["#/search"]();
-    });
-  });
-
   document.getElementById("search-form").addEventListener("submit", async (e) => {
     e.preventDefault();
     const fd = new FormData(e.target);
@@ -407,7 +400,6 @@ function drawSearchForm(defaults) {
       disability4to6: Number(fd.get("disability4to6")) || 0,
     };
     const payload = {
-      rail_type: searchState.railType,
       departure: fd.get("departure"),
       arrival: fd.get("arrival"),
       date: fromDateInputValue(fd.get("date")),
@@ -462,6 +454,7 @@ function drawTrainResults() {
           </label>
         </div>
         <label class="checkbox-row"><input type="checkbox" name="auto_pay"> 예매 성공 시 자동 결제 (설정에 카드 등록 필요)</label>
+        <label class="checkbox-row"><input type="checkbox" name="allow_standby"> 예약대기도 잡기 (끄면 실제 좌석이 있는 표만 예매)</label>
         <div id="macro-start-error" class="error-text"></div>
         <button type="submit" id="macro-start-btn" disabled>선택한 열차로 매크로 시작 (0개 선택됨)</button>
       </form>
@@ -494,7 +487,6 @@ function drawTrainResults() {
       disability4to6: Number(sfd.get("disability4to6")) || 0,
     };
     const payload = {
-      rail_type: searchState.railType,
       departure: sfd.get("departure"),
       arrival: sfd.get("arrival"),
       date: fromDateInputValue(sfd.get("date")),
@@ -503,6 +495,7 @@ function drawTrainResults() {
       train_indices: Array.from(searchState.selected).sort((a, b) => a - b),
       seat_type: fd.get("seat_type"),
       auto_pay: fd.get("auto_pay") === "on",
+      allow_standby: fd.get("allow_standby") === "on",
     };
     try {
       const data = await API.post("/api/macro/start", payload);
@@ -521,17 +514,55 @@ function drawTrainResults() {
  * GET /api/macro/active, WS /ws/macro/{task_id}, DELETE /api/macro/{id}
  * ──────────────────────────────────────────────────────────── */
 
-const macroSockets = {}; // task_id -> WebSocket
+/* 매크로는 서버 스레드에서 돌기 때문에 WebSocket이 끊겨도 계속 진행된다.
+ * 끊기는 건 화면뿐이므로, 아래 로직은 전부 "화면을 서버 상태에 다시 맞추는"
+ * 일만 한다 — 매크로를 시작/취소하는 경로는 건드리지 않는다. */
+
+const MACRO_RETRY_DELAYS = [1000, 2000, 4000, 8000, 15000, 30000];
+const MACRO_STALL_MS = 20000; // tick이 1~2초마다 오므로 이만큼 조용하면 죽은 연결
+const MACRO_TERMINAL = ["success", "failed", "cancelled"];
+
+const macroSockets = {};     // task_id -> WebSocket
+const macroTasks = {};       // task_id -> 마지막 상태 스냅샷 (재연결에 필요)
+const macroRetryTimers = {}; // task_id -> setTimeout id
+const macroRetryCount = {};  // task_id -> 연속 실패 횟수 (백오프 단계)
+const macroLastSeen = {};    // task_id -> 마지막 메시지 수신 시각
+const macroDone = new Set(); // 종료된 task_id — 재연결하지 않는다
+let macroMonitorActive = false;
+let macroStallTimer = null;
+
+function clearMacroRetry(taskId) {
+  if (macroRetryTimers[taskId]) clearTimeout(macroRetryTimers[taskId]);
+  delete macroRetryTimers[taskId];
+}
+
+/** 소켓을 "의도적으로" 닫는다. macroSockets에서 먼저 지우기 때문에 close
+ *  핸들러가 이걸 사고로 오해해서 재연결을 걸지 않는다. */
+function dropMacroSocket(taskId) {
+  clearMacroRetry(taskId);
+  const ws = macroSockets[taskId];
+  if (!ws) return;
+  delete macroSockets[taskId];
+  try { ws.close(); } catch (e) { /* noop */ }
+}
+
+function dropAllMacroSockets() {
+  Object.keys(macroSockets).forEach(dropMacroSocket);
+  Object.keys(macroRetryTimers).forEach(clearMacroRetry);
+}
 
 function closeAllSockets() {
-  Object.keys(macroSockets).forEach((id) => {
-    try { macroSockets[id].close(); } catch (e) { /* noop */ }
-    delete macroSockets[id];
-  });
+  macroMonitorActive = false;
+  if (macroStallTimer) { clearInterval(macroStallTimer); macroStallTimer = null; }
+  dropAllMacroSockets();
+  [macroTasks, macroRetryCount, macroLastSeen].forEach((m) =>
+    Object.keys(m).forEach((k) => delete m[k]));
+  macroDone.clear();
 }
 
 routes["#/macro"] = async function renderMacro() {
   h(`<div class="empty-state">불러오는 중...</div>`);
+  macroMonitorActive = true;
   try {
     const data = await API.get("/api/macro/active");
     drawMacroList(data.tasks || []);
@@ -540,6 +571,65 @@ routes["#/macro"] = async function renderMacro() {
   }
   setCleanup(() => closeAllSockets());
 };
+
+/** 앱이 다시 앞으로 나오거나 네트워크가 복구됐을 때 화면을 서버 상태에 맞춘다.
+ *  백그라운드에서 돌아온 소켓은 살아있는 척하다 죽어있는 경우가 많아서,
+ *  상태를 HTTP로 다시 받아온 뒤 소켓을 통째로 새로 연다. */
+let macroResyncing = false;
+
+async function resyncMacroMonitor() {
+  if (!macroMonitorActive || currentPath() !== "#/macro") return;
+  // visibilitychange / pageshow / online 이 한꺼번에 터질 수 있다
+  if (macroResyncing) return;
+  macroResyncing = true;
+  try {
+    await doResyncMacroMonitor();
+  } finally {
+    macroResyncing = false;
+  }
+}
+
+async function doResyncMacroMonitor() {
+  dropAllMacroSockets();
+  Object.keys(macroRetryCount).forEach((k) => { macroRetryCount[k] = 0; });
+
+  let tasks;
+  try {
+    tasks = (await API.get("/api/macro/active")).tasks || [];
+  } catch (err) {
+    // 네트워크가 아직 안 돌아왔다 — 소켓 백오프에 맡긴다
+    Object.keys(macroTasks).forEach(scheduleMacroReconnect);
+    return;
+  }
+
+  const known = Object.keys(macroTasks);
+  // 화면에 없던 매크로가 생겼으면(다른 기기에서 시작 등) 통째로 다시 그린다
+  if (known.length === 0 || tasks.some((t) => !macroTasks[t.task_id])) {
+    drawMacroList(tasks);
+    return;
+  }
+
+  tasks.forEach((t) => { applyMacroSnapshot(t); connectMacroSocket(t); });
+
+  // 백그라운드 사이에 끝난 매크로는 active 목록에서 빠지므로 개별 조회한다
+  const activeIds = new Set(tasks.map((t) => t.task_id));
+  known
+    .filter((id) => !activeIds.has(id) && !macroDone.has(id))
+    .forEach(async (id) => {
+      try {
+        applyMacroSnapshot(await API.get(`/api/macro/${id}`));
+      } catch (err) {
+        markMacroDone(id);
+        macroLog(id, "상태를 확인할 수 없습니다 — 새로고침해 주세요", true);
+      }
+    });
+}
+
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "visible") resyncMacroMonitor();
+});
+window.addEventListener("online", resyncMacroMonitor);
+window.addEventListener("pageshow", resyncMacroMonitor);
 
 function macroStatusLabel(status) {
   const map = {
@@ -550,6 +640,13 @@ function macroStatusLabel(status) {
 }
 
 function drawMacroList(tasks) {
+  // DOM을 새로 그리므로 기존 소켓/타이머/상태는 전부 버린다
+  dropAllMacroSockets();
+  [macroTasks, macroRetryCount, macroLastSeen].forEach((m) =>
+    Object.keys(m).forEach((k) => delete m[k]));
+  macroDone.clear();
+  macroMonitorActive = true;
+
   h(`
     <div style="display:flex; justify-content:space-between; align-items:center;">
       <h2>매크로 모니터</h2>
@@ -567,6 +664,24 @@ function drawMacroList(tasks) {
     bindMacroCard(t.task_id);
     connectMacroSocket(t);
   });
+
+  startMacroStallWatchdog();
+}
+
+/** 매크로는 1~2초마다 tick을 보낸다. 화면이 앞에 떠 있는데도 그만큼 조용하면
+ *  소켓이 (브라우저는 모르게) 죽은 것이므로 강제로 다시 연결한다. */
+function startMacroStallWatchdog() {
+  if (macroStallTimer) clearInterval(macroStallTimer);
+  macroStallTimer = setInterval(() => {
+    if (!macroMonitorActive || document.visibilityState !== "visible") return;
+    Object.keys(macroSockets).forEach((taskId) => {
+      if (macroDone.has(taskId)) return;
+      if (Date.now() - (macroLastSeen[taskId] || 0) < MACRO_STALL_MS) return;
+      macroLog(taskId, "실시간 연결이 멈춰서 다시 연결합니다", true);
+      dropMacroSocket(taskId);
+      scheduleMacroReconnect(taskId);
+    });
+  }, 5000);
 }
 
 function taskCardHtml(t) {
@@ -574,13 +689,14 @@ function taskCardHtml(t) {
     <div class="card" id="macro-card-${t.task_id}">
       <div class="list-row">
         <div>
-          <b>${escapeHtml(t.rail_type)}</b> ${escapeHtml(t.departure)} → ${escapeHtml(t.arrival)}
+          <b>${escapeHtml(t.departure)} → ${escapeHtml(t.arrival)}</b>
           <div style="font-size:0.82rem;color:var(--text-dim)">${escapeHtml(fmtDate(t.date))} ${escapeHtml(fmtTime(t.time))} 이후</div>
         </div>
         <span class="badge ${t.status}" id="macro-badge-${t.task_id}">${macroStatusLabel(t.status)}</span>
       </div>
-      <div style="font-size:0.85rem;color:var(--text-dim)" id="macro-meta-${t.task_id}">
-        시도 ${t.attempts}회 · 경과 ${t.elapsed}초
+      <div style="font-size:0.85rem;color:var(--text-dim)">
+        <span id="macro-meta-${t.task_id}">시도 ${t.attempts}회 · 경과 ${t.elapsed}초</span>
+        <span class="conn-state" id="macro-conn-${t.task_id}"></span>
       </div>
       <div class="btn-row">
         <button class="danger small" data-cancel="${t.task_id}">매크로 취소</button>
@@ -617,29 +733,101 @@ function macroLog(taskId, text, isErr = false) {
   box.scrollTop = box.scrollHeight;
 }
 
+function setMacroConn(taskId, state) {
+  const el = document.getElementById(`macro-conn-${taskId}`);
+  if (!el) return;
+  const labels = { live: "● 실시간", connecting: "● 연결 중…", retrying: "● 재연결 중…", done: "" };
+  el.textContent = labels[state] || "";
+  el.className = `conn-state ${state}`;
+}
+
+/** 서버 스냅샷(task_manager.get_status 형태)을 화면에 반영한다. */
+function applyMacroSnapshot(t) {
+  if (!t || !t.task_id) return;
+  const taskId = t.task_id;
+  macroTasks[taskId] = t;
+  const badge = document.getElementById(`macro-badge-${taskId}`);
+  if (badge) { badge.textContent = macroStatusLabel(t.status); badge.className = `badge ${t.status}`; }
+  const meta = document.getElementById(`macro-meta-${taskId}`);
+  if (meta && t.attempts !== undefined) meta.textContent = `시도 ${t.attempts}회 · 경과 ${t.elapsed}초`;
+  if (MACRO_TERMINAL.includes(t.status)) markMacroDone(taskId);
+}
+
+function markMacroDone(taskId) {
+  macroDone.add(taskId);
+  clearMacroRetry(taskId);
+  setMacroConn(taskId, "done");
+  const card = document.getElementById(`macro-card-${taskId}`);
+  const cancelBtn = card && card.querySelector(`[data-cancel="${taskId}"]`);
+  if (cancelBtn) cancelBtn.disabled = true;
+}
+
+function scheduleMacroReconnect(taskId) {
+  if (!macroMonitorActive || macroDone.has(taskId)) return;
+  if (macroRetryTimers[taskId]) return; // 이미 예약됨
+  const attempt = macroRetryCount[taskId] || 0;
+  macroRetryCount[taskId] = attempt + 1;
+  const delay = MACRO_RETRY_DELAYS[Math.min(attempt, MACRO_RETRY_DELAYS.length - 1)];
+  setMacroConn(taskId, "retrying");
+  macroRetryTimers[taskId] = setTimeout(() => {
+    delete macroRetryTimers[taskId];
+    if (macroTasks[taskId]) connectMacroSocket(macroTasks[taskId]);
+  }, delay);
+}
+
 function connectMacroSocket(task) {
-  if (macroSockets[task.task_id]) return;
+  const taskId = task.task_id;
+  macroTasks[taskId] = task;
+  if (macroDone.has(taskId)) return;
+  if (macroSockets[taskId]) return; // 이미 연결됐거나 연결 중
+
   let ws;
   try {
-    ws = new WebSocket(wsUrl(task.task_id));
+    ws = new WebSocket(wsUrl(taskId));
   } catch (e) {
-    macroLog(task.task_id, "WebSocket 연결 실패", true);
+    macroLog(taskId, "WebSocket 연결 실패", true);
+    scheduleMacroReconnect(taskId);
     return;
   }
-  macroSockets[task.task_id] = ws;
+  macroSockets[taskId] = ws;
+  macroLastSeen[taskId] = Date.now();
+  setMacroConn(taskId, macroRetryCount[taskId] ? "retrying" : "connecting");
+
+  ws.addEventListener("open", () => {
+    if (macroRetryCount[taskId]) macroLog(taskId, "실시간 연결이 복구되었습니다");
+    macroRetryCount[taskId] = 0;
+    macroLastSeen[taskId] = Date.now();
+    setMacroConn(taskId, "live");
+  });
 
   ws.addEventListener("message", (ev) => {
+    macroLastSeen[taskId] = Date.now();
+    if (!macroDone.has(taskId)) setMacroConn(taskId, "live");
+    if (ev.data === "pong") return;
     let data;
     try { data = JSON.parse(ev.data); } catch (e) { return; }
-    if (ev.data === "pong") return;
+    handleMacroEvent(taskId, data);
+  });
 
-    const badge = document.getElementById(`macro-badge-${task.task_id}`);
-    const meta = document.getElementById(`macro-meta-${task.task_id}`);
+  ws.addEventListener("close", () => {
+    // dropMacroSocket()이 의도적으로 닫은 소켓이면 재연결하지 않는다
+    if (macroSockets[taskId] !== ws) return;
+    delete macroSockets[taskId];
+    scheduleMacroReconnect(taskId);
+  });
+
+  // error 뒤에는 항상 close가 오므로 재연결은 close에서만 처리한다
+  ws.addEventListener("error", () => { /* noop */ });
+}
+
+function handleMacroEvent(taskId, data) {
+    const badge = document.getElementById(`macro-badge-${taskId}`);
+    const meta = document.getElementById(`macro-meta-${taskId}`);
 
     if (!data.type) {
-      // 최초 접속 시 서버가 보내는 현재 상태 스냅샷 (task_manager.get_status 형태)
-      if (badge) { badge.textContent = macroStatusLabel(data.status); badge.className = `badge ${data.status}`; }
-      if (meta) meta.textContent = `시도 ${data.attempts}회 · 경과 ${data.elapsed}초`;
+      // 접속 직후 서버가 보내는 현재 상태 스냅샷. 재연결 때마다 다시 오므로
+      // 끊겨 있던 사이에 바뀐 상태가 여기서 저절로 복구된다.
+      applyMacroSnapshot(data);
       return;
     }
 
@@ -649,76 +837,62 @@ function connectMacroSocket(task) {
         if (meta) meta.textContent = `시도 ${data.attempts}회 · 경과 ${data.elapsed}초`;
         break;
       case "relogin":
-        macroLog(task.task_id, data.message || "재로그인");
+        macroLog(taskId, data.message || "재로그인");
         break;
       case "error":
-        macroLog(task.task_id, data.message || "오류 발생 (재시도 계속)", true);
+        macroLog(taskId, data.message || "오류 발생 (재시도 계속)", true);
+        break;
+      case "standby_discarded":
+        macroLog(taskId, data.message || "예약대기로 잡혀서 취소했습니다", true);
         break;
       case "success": {
         if (badge) { badge.textContent = "예매 성공"; badge.className = "badge success"; }
         const r = data.reservation || {};
-        macroLog(task.task_id, `예매 성공! ${r.train_name || ""} ${r.train_number || ""} ${r.dep_station || ""}→${r.arr_station || ""} (${r.total_cost || 0}원)`);
+        const seats = formatSeats(r.tickets);
+        macroLog(taskId, `예매 성공! ${r.train_name || ""} ${r.train_number || ""} ${r.dep_station || ""}→${r.arr_station || ""} (${r.total_cost || 0}원)`);
+        if (seats) macroLog(taskId, `좌석: ${seats}`);
         toast("매크로 예매 성공!", true);
-        const card = document.getElementById(`macro-card-${task.task_id}`);
-        const cancelBtn = card && card.querySelector(`[data-cancel="${task.task_id}"]`);
-        if (cancelBtn) cancelBtn.disabled = true;
+        markMacroDone(taskId);
         break;
       }
       case "failed": {
         if (badge) { badge.textContent = "실패"; badge.className = "badge failed"; }
         if (meta && data.attempts !== undefined) meta.textContent = `시도 ${data.attempts}회 · 경과 ${data.elapsed}초`;
-        macroLog(task.task_id, data.message || "매크로 실패", true);
-        const card = document.getElementById(`macro-card-${task.task_id}`);
-        const cancelBtn = card && card.querySelector(`[data-cancel="${task.task_id}"]`);
-        if (cancelBtn) cancelBtn.disabled = true;
+        macroLog(taskId, data.message || "매크로 실패", true);
+        markMacroDone(taskId);
         break;
       }
       case "cancelled":
         if (badge) { badge.textContent = "취소됨"; badge.className = "badge cancelled"; }
         if (meta && data.attempts !== undefined) meta.textContent = `시도 ${data.attempts}회 · 경과 ${data.elapsed}초`;
-        macroLog(task.task_id, "매크로가 취소되었습니다");
+        macroLog(taskId, "매크로가 취소되었습니다");
+        markMacroDone(taskId);
         break;
       default:
-        macroLog(task.task_id, JSON.stringify(data));
+        macroLog(taskId, JSON.stringify(data));
     }
-  });
-
-  ws.addEventListener("close", () => { delete macroSockets[task.task_id]; });
-  ws.addEventListener("error", () => macroLog(task.task_id, "연결 오류", true));
 }
 
 /* ────────────────────────────────────────────────────────────
  * 예약 확인 #/reservations
- * GET /api/reservations/{rail_type}, POST .../pay, DELETE .../{reservation_number}
+ * GET /api/reservations, POST /api/reservations/pay, DELETE /api/reservations/{reservation_number}
  * ──────────────────────────────────────────────────────────── */
-
-let reservationRailType = "SRT";
 
 routes["#/reservations"] = async function renderReservations() {
   h(`
     <h2>예약 확인</h2>
-    <div class="tabs">
-      <button data-rail="SRT" class="${reservationRailType === "SRT" ? "active" : ""}">SRT</button>
-      <button data-rail="KTX" class="${reservationRailType === "KTX" ? "active" : ""}">KTX</button>
-    </div>
     <div id="reservation-list"><div class="empty-state">불러오는 중...</div></div>
   `);
-  view.querySelectorAll(".tabs button").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      reservationRailType = btn.dataset.rail;
-      routes["#/reservations"]();
-    });
-  });
   await loadReservations();
 };
 
 async function loadReservations() {
   const box = document.getElementById("reservation-list");
   try {
-    const data = await API.get(`/api/reservations/${reservationRailType}`);
+    const data = await API.get("/api/reservations");
     drawReservations(data.reservations || []);
   } catch (err) {
-    box.innerHTML = `<p class="error-text">${escapeHtml(err.message)}</p><p class="hint"><a href="#/settings">설정에서 ${escapeHtml(reservationRailType)} 계정 등록하기</a></p>`;
+    box.innerHTML = `<p class="error-text">${escapeHtml(err.message)}</p><p class="hint"><a href="#/settings">설정에서 코레일 계정 등록하기</a></p>`;
   }
 }
 
@@ -743,6 +917,9 @@ function drawReservations(list) {
         요금 ${Number(r.total_cost || 0).toLocaleString()}원 · 좌석 ${r.seat_count}석
         ${r.is_waiting ? ' · <span class="badge pending">예약대기</span>' : ""}
       </div>
+      ${formatSeats(r.tickets)
+        ? `<div class="seat-info">${escapeHtml(formatSeats(r.tickets))}</div>`
+        : ""}
       <div class="btn-row">
         ${!r.paid ? `<button class="small" data-pay="${escapeHtml(r.reservation_number)}" data-idx="${i}">결제</button>` : ""}
         <button class="danger small" data-cancel="${escapeHtml(r.reservation_number)}" data-idx="${i}">${r.paid ? "취소/환불" : "취소"}</button>
@@ -754,7 +931,7 @@ function drawReservations(list) {
     btn.addEventListener("click", async () => {
       btn.disabled = true;
       try {
-        await API.post(`/api/reservations/${reservationRailType}/pay`, { reservation_number: btn.dataset.pay });
+        await API.post("/api/reservations/pay", { reservation_number: btn.dataset.pay });
         toast("결제되었습니다", true);
         await loadReservations();
       } catch (err) {
@@ -768,7 +945,7 @@ function drawReservations(list) {
       if (!confirm("정말 취소/환불하시겠습니까?")) return;
       btn.disabled = true;
       try {
-        await API.del(`/api/reservations/${reservationRailType}/${encodeURIComponent(btn.dataset.cancel)}`);
+        await API.del(`/api/reservations/${encodeURIComponent(btn.dataset.cancel)}`);
         toast("처리되었습니다", true);
         await loadReservations();
       } catch (err) {
@@ -784,7 +961,6 @@ function drawReservations(list) {
  * ──────────────────────────────────────────────────────────── */
 
 let settingsTab = "account";
-let settingsRail = "SRT"; // 계정/역/기본값 탭에서 공용으로 쓰는 rail_type 선택
 
 routes["#/settings"] = function renderSettings() {
   h(`
@@ -814,21 +990,7 @@ routes["#/settings"] = function renderSettings() {
   renderers[settingsTab]();
 };
 
-function railSwitcher(onChange) {
-  return `
-    <div class="radio-row" style="margin-bottom:12px;">
-      <label class="radio-row"><input type="radio" name="settings-rail" value="SRT" ${settingsRail === "SRT" ? "checked" : ""}> SRT</label>
-      <label class="radio-row"><input type="radio" name="settings-rail" value="KTX" ${settingsRail === "KTX" ? "checked" : ""}> KTX</label>
-    </div>
-  `;
-}
-function bindRailSwitcher(rerender) {
-  view.querySelectorAll('input[name="settings-rail"]').forEach((r) => {
-    r.addEventListener("change", (e) => { settingsRail = e.target.value; rerender(); });
-  });
-}
-
-// -- 계정 (SRT/KTX 로그인 = POST /api/auth/login) --
+// -- 계정 (코레일 로그인 = POST /api/auth/login) --
 async function renderSettingsAccount() {
   const box = document.getElementById("settings-body");
   let status;
@@ -839,28 +1001,27 @@ async function renderSettingsAccount() {
     return;
   }
   box.innerHTML = `
-    ${railSwitcher()}
     <div class="card">
       <div class="masked-info">
-        ${settingsRail} 상태:
-        ${status[settingsRail]?.logged_in
-          ? `<span class="badge logged_in">연결됨</span> (아이디: ${escapeHtml(status[settingsRail].id || "")})`
+        코레일 계정 상태:
+        ${status.logged_in
+          ? `<span class="badge logged_in">연결됨</span> (아이디: ${escapeHtml(status.id || "")})`
           : '<span class="badge pending">미연결</span>'}
       </div>
       <form id="account-form">
-        <label>${settingsRail} 아이디 (또는 이메일)
+        <label>코레일 아이디 (회원번호 · 이메일 · 휴대폰번호)
           <input name="id" required>
         </label>
-        <label>${settingsRail} 비밀번호
+        <label>코레일 비밀번호
           <input name="password" type="password" required>
         </label>
         <div id="account-error" class="error-text"></div>
         <div id="account-ok" class="ok-text"></div>
         <button type="submit">저장 및 로그인 확인</button>
       </form>
+      <p class="hint">2026년 9월 고속철도 통합으로 수서·동탄·평택지제 등 옛 SRT 구간도 코레일 계정으로 예매합니다.</p>
     </div>
   `;
-  bindRailSwitcher(renderSettingsAccount);
 
   document.getElementById("account-form").addEventListener("submit", async (e) => {
     e.preventDefault();
@@ -870,12 +1031,11 @@ async function renderSettingsAccount() {
     errEl.textContent = ""; okEl.textContent = "";
     try {
       const data = await API.post("/api/auth/login", {
-        rail_type: settingsRail,
         id: fd.get("id"),
         password: fd.get("password"),
       });
       okEl.textContent = `연결 완료: ${data.user?.name || ""}`;
-      toast(`${settingsRail} 계정이 저장되었습니다`, true);
+      toast("코레일 계정이 저장되었습니다", true);
       renderSettingsAccount();
     } catch (err) {
       errEl.textContent = err.message;
@@ -990,14 +1150,13 @@ async function renderSettingsStations() {
   const box = document.getElementById("settings-body");
   let data;
   try {
-    data = await API.get(`/api/settings/stations/${settingsRail}`);
+    data = await API.get("/api/settings/stations");
   } catch (err) {
     box.innerHTML = `<p class="error-text">${escapeHtml(err.message)}</p>`;
     return;
   }
   const selected = new Set(data.selected || []);
   box.innerHTML = `
-    ${railSwitcher()}
     <div class="card">
       <h3 style="margin-top:0">즐겨찾는 역 (검색 화면 목록에 표시됨)</h3>
       <div class="station-grid">
@@ -1008,11 +1167,10 @@ async function renderSettingsStations() {
       <button id="stations-save">저장</button>
     </div>
   `;
-  bindRailSwitcher(renderSettingsStations);
   document.getElementById("stations-save").addEventListener("click", async () => {
     const checked = Array.from(view.querySelectorAll(".station-grid input:checked")).map((c) => c.value);
     try {
-      await API.put(`/api/settings/stations/${settingsRail}`, { stations: checked });
+      await API.put("/api/settings/stations", { stations: checked });
       toast("저장되었습니다", true);
     } catch (err) {
       toast(err.message);
@@ -1034,7 +1192,7 @@ async function renderSettingsOptions() {
   const OPTS = [
     ["child", "어린이"], ["senior", "경로우대"],
     ["disability1to3", "중증장애인"], ["disability4to6", "경증장애인"],
-    ["ktx", "KTX만 검색"],
+    ["ktx", "KTX·KTX-산천만 검색 (무궁화/ITX 제외)"],
   ];
   box.innerHTML = `
     <div class="card">
@@ -1061,14 +1219,19 @@ async function renderSettingsDefaults() {
   const box = document.getElementById("settings-body");
   let d;
   try {
-    d = await API.get(`/api/settings/defaults/${settingsRail}`);
+    d = await API.get("/api/settings/defaults");
   } catch (err) {
     box.innerHTML = `<p class="error-text">${escapeHtml(err.message)}</p>`;
     return;
   }
-  const stations = (state.stationsCache && state.stationsCache[settingsRail]) || [];
+  if (!state.stationsCache) {
+    // 검색 화면을 거치지 않고 바로 설정에 들어온 경우 역 목록이 비어 있다.
+    try {
+      state.stationsCache = (await API.get("/api/trains/stations")).stations || [];
+    } catch { /* 실패해도 폼 자체는 그린다 */ }
+  }
+  const stations = state.stationsCache || [];
   box.innerHTML = `
-    ${railSwitcher()}
     <div class="card">
       <form id="defaults-form">
         <div class="row">
@@ -1101,14 +1264,13 @@ async function renderSettingsDefaults() {
       </form>
     </div>
   `;
-  bindRailSwitcher(renderSettingsDefaults);
   document.getElementById("defaults-form").addEventListener("submit", async (e) => {
     e.preventDefault();
     const fd = new FormData(e.target);
     const errEl = document.getElementById("defaults-error");
     errEl.textContent = "";
     try {
-      await API.put(`/api/settings/defaults/${settingsRail}`, {
+      await API.put("/api/settings/defaults", {
         departure: fd.get("departure") || null,
         arrival: fd.get("arrival") || null,
         date: fd.get("date") ? fromDateInputValue(fd.get("date")) : "",
@@ -1219,7 +1381,7 @@ function drawHistoryList(tasks) {
     <div class="card">
       <div class="list-row">
         <div>
-          <b>${escapeHtml(t.rail_type)}</b> ${escapeHtml(t.departure)} → ${escapeHtml(t.arrival)}
+          <b>${escapeHtml(t.departure)} → ${escapeHtml(t.arrival)}</b>
           <div style="font-size:0.82rem;color:var(--text-dim)">${escapeHtml(fmtDate(t.date))} ${escapeHtml(fmtTime(t.time))}</div>
         </div>
         <span class="badge ${t.status}">${macroStatusLabel(t.status)}</span>

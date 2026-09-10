@@ -2,7 +2,7 @@
 // offline fallback); icons/manifest use cache-first (rarely change, and a
 // stale icon is harmless). /api/* and /ws/* are always network-only (live
 // data, must never be served stale).
-const CACHE_NAME = "train-static-v2";
+const CACHE_NAME = "train-static-v4";
 const PRECACHE = [
   "/",
   "/index.html",

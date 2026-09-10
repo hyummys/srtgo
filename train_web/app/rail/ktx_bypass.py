@@ -108,3 +108,16 @@ class KorailBypass(Korail):
 
         self.logined = False
         raise KorailError("로그인 실패 (RSA 키 로테이션 재시도 초과)")
+
+    def ticket_info(self, rsv_id=None):
+        """좌석 조회 결과를 항상 (좌석목록, wct_no) 2-튜플로 정규화한다.
+
+        srtgo/ktx.py의 원본은 좌석 정보가 비면 `[]` 또는 `None`을 돌려주는데,
+        호출부인 reservations()는 무조건 2-튜플로 언패킹한다(ktx.py:835)
+        → ValueError/TypeError로 예약 목록 조회 전체가 죽는다.
+        srtgo/ 는 수정 금지이므로 여기서 반환값 모양만 맞춰준다.
+        """
+        result = super().ticket_info(rsv_id)
+        if isinstance(result, tuple) and len(result) == 2:
+            return result
+        return [], None
